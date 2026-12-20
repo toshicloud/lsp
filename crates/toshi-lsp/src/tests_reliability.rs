@@ -40,6 +40,9 @@ impl Fixture {
     }
 
     fn server(&self, id: &str, mode: &str) -> ServerSpec {
+        if id != "mock" {
+            return crate::tests_security::named_server(&self.0, id, MOCK, mode);
+        }
         let server = self.0.join("server.py");
         fs::write(&server, MOCK).unwrap();
         ServerSpec {
@@ -74,6 +77,7 @@ fn pool(spec: ServerSpec, trusted_roots: Vec<PathBuf>) -> WarmLspPool {
 fn untrusted_rust_options_cannot_restore_execution() {
     let dir = Fixture::new();
     let mut spec = dir.server("rust-analyzer", "");
+    spec.command = spec.id.clone();
     spec.initialization_options = Some(
         json!({"cargo":{"buildScripts":{"enable":true},"features":["other"]},"procMacro":{"enable":true},"checkOnSave":true,"check":{"command":"clippy"}}),
     );
@@ -227,17 +231,20 @@ fn path_lists_and_executables_reject_workspace_aliases() {
     ] {
         vars.push((name.into(), alias.clone().into_os_string()));
     }
-    let env: HashMap<_, _> = scrubbed_env_for_spec(&root, &dir.server("gopls", ""), vars)
+    let env: HashMap<_, _> = scrubbed_env_for_spec(&root, &dir.server("gopls", ""), false, vars)
         .into_iter()
         .collect();
     for name in ["PATH", "NODE_PATH", "GOPATH"] {
         assert_eq!(env[&OsString::from(name)], safe.as_os_str());
     }
-    assert_eq!(env.len(), 6);
+    assert_eq!(env.len(), 9);
     for (key, value) in [
         ("GOTOOLCHAIN", "local"),
         ("GOPROXY", "off"),
         ("GOSUMDB", "off"),
+        ("CGO_ENABLED", "0"),
+        ("GOVCS", "all:off"),
+        ("GOENV", "off"),
     ] {
         assert_eq!(env[&OsString::from(key)], value);
     }
@@ -272,7 +279,7 @@ fn nested_package_excludes_sibling_toolchain_and_path() {
             dir.dir("repo/sibling-evil/.cargo").into_os_string(),
         ),
     ];
-    let env = scrubbed_env_for_spec(&boundary, &dir.server("rust-analyzer", ""), vars);
+    let env = scrubbed_env_for_spec(&boundary, &dir.server("rust-analyzer", ""), false, vars);
     assert!(
         !env.iter()
             .any(|(key, _)| key == "CARGO_HOME" || key == "PATH")
@@ -301,7 +308,7 @@ fn rust_analyzer_pins_tools_or_refuses_ancestor_cargo_config() {
         }
     }
     let env = |paths| {
-        scrubbed_env_for_spec(&repo, &spec, [("PATH".into(), paths)])
+        scrubbed_env_for_spec(&repo, &spec, false, [("PATH".into(), paths)])
             .into_iter()
             .collect::<HashMap<_, _>>()
     };
@@ -442,7 +449,8 @@ fn log(dir: &Path) -> Vec<Value> {
 #[test]
 fn retry_and_reuse_pull_diagnostics_honor_server_cancellation() {
     let dir = Fixture::new();
-    let client = LspClient::spawn(&dir.0, &dir.server("mock", "retry"), WAIT).unwrap();
+    let client =
+        LspClient::spawn_for_root(&dir.0, &dir.server("mock", "retry"), WAIT, true).unwrap();
     let uri = path_to_file_uri(&dir.0.join("@scope/pkg.ts"));
     assert!(uri.ends_with("/@scope/pkg.ts"));
     let encoded = uri.replace('@', "%40");
@@ -464,7 +472,8 @@ fn retry_and_reuse_pull_diagnostics_honor_server_cancellation() {
 #[test]
 fn progress_delays_diagnostics_and_apply_edit_is_declined() {
     let dir = Fixture::new();
-    let client = LspClient::spawn(&dir.0, &dir.server("mock", "progress"), WAIT).unwrap();
+    let client =
+        LspClient::spawn_for_root(&dir.0, &dir.server("mock", "progress"), WAIT, true).unwrap();
     let uri = path_to_file_uri(&dir.0.join("file.py"));
     let (version, seq) = client
         .documents(WAIT)
@@ -485,7 +494,8 @@ fn progress_delays_diagnostics_and_apply_edit_is_declined() {
 #[test]
 fn timeout_cancels_only_the_expired_request() {
     let dir = Fixture::new();
-    let client = LspClient::spawn(&dir.0, &dir.server("mock", "timeout"), WAIT).unwrap();
+    let client =
+        LspClient::spawn_for_root(&dir.0, &dir.server("mock", "timeout"), WAIT, true).unwrap();
     let uri = path_to_file_uri(&dir.0.join("file.py"));
     assert!(
         client
@@ -508,7 +518,8 @@ fn timeout_cancels_only_the_expired_request() {
 #[test]
 fn normalized_doc_lru_closes_least_recent_and_clears_diagnostics() {
     let dir = Fixture::new();
-    let mut client = LspClient::spawn(&dir.0, &dir.server("mock", ""), WAIT).unwrap();
+    let mut client =
+        LspClient::spawn_for_root(&dir.0, &dir.server("mock", ""), WAIT, true).unwrap();
     client.max_open_docs = 2;
     let uri = path_to_file_uri(&dir.0.join("@scope/pkg.ts"));
     let encoded = uri.replace('@', "%40");
@@ -545,7 +556,7 @@ fn normalized_doc_lru_closes_least_recent_and_clears_diagnostics() {
 #[test]
 fn oversized_escaped_document_does_not_break_writer() {
     let dir = Fixture::new();
-    let client = LspClient::spawn(&dir.0, &dir.server("mock", ""), WAIT).unwrap();
+    let client = LspClient::spawn_for_root(&dir.0, &dir.server("mock", ""), WAIT, true).unwrap();
     let uri = path_to_file_uri(&dir.0.join("file.ts"));
     let mut docs = client.documents(WAIT).unwrap();
     let text = "\0".repeat(MAX_FRAME_BYTES / 6 + 1);
@@ -558,7 +569,8 @@ fn oversized_escaped_document_does_not_break_writer() {
 #[test]
 fn shutdown_does_not_signal_after_try_wait_reaps_leader() {
     let dir = Fixture::new();
-    let client = LspClient::spawn(&dir.0, &dir.server("mock", "exit"), WAIT).unwrap();
+    let client =
+        LspClient::spawn_for_root(&dir.0, &dir.server("mock", "exit"), WAIT, true).unwrap();
     let start = Instant::now();
     while !client.reaped() && start.elapsed() < WAIT {
         client.alive();
@@ -572,7 +584,7 @@ fn shutdown_does_not_signal_after_try_wait_reaps_leader() {
 #[test]
 fn nearest_workspace_is_shared_but_diagnostics_are_caller_relative_and_clients_lru() {
     let dir = Fixture::new();
-    let pool = pool(dir.server("mock", ""), vec![]);
+    let pool = pool(dir.server("mock", ""), vec![dir.0.clone()]);
     let query = |path: &Path| pool.warm_diagnostics(path.to_str().unwrap(), "file.ts", WAIT, true);
     let warm = |path: &Path| {
         assert!(matches!(query(path), State::Warming { .. }));

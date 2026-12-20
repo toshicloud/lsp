@@ -125,6 +125,7 @@ impl Workspace {
         let raw = json!({"ts":{"id":"mock","command":"python3",
             "args":["-u", self.dir.join("../server.py"), mode], "debounce_ms":20}});
         LspPoolConfig {
+            trusted_roots: vec![self.dir.clone()],
             overrides: parse_server_overrides(&raw.to_string()),
             allow_path_discovery: false,
             ..Default::default()
@@ -354,7 +355,7 @@ fn user_config_warms_verifies_and_enriches_without_env_opt_in() {
         let mut other = config.clone();
         let server = other.servers.get_mut("typescript").unwrap();
         if changed == "command" {
-            server.command = "another-server".into();
+            server.command = "sh".into();
         } else {
             server.args.push("--pull".into());
         }

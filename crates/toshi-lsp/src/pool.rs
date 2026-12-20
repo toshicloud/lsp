@@ -11,7 +11,7 @@ use crate::{
 
 use super::client::{CALL_HIERARCHY_TIMEOUT, Documents, LspClient};
 use super::detect::{ServerCatalog, ServerSpec, language, parse_server_overrides};
-use super::hardening::{checked_options, is_pyright, is_rust_analyzer, is_ts_server};
+use super::hardening::checked_options;
 use super::protocol::{MAX_FRAME_BYTES, path_to_file_uri};
 use super::semantic::SEMANTIC_TIMEOUT;
 use super::trust::{is_trusted_root, read_bounded, security_boundary, workspace_root};
@@ -269,6 +269,7 @@ impl WarmLspPool {
     }
 
     fn target(&self, root: &str, path: &str, config: &LspConfig) -> Result<Target, State> {
+        config.validate().map_err(unavailable)?;
         let (caller_root, path) = resolve_confined_path(root, path)
             .ok_or_else(|| unavailable("file outside workspace or missing"))?;
         let file = Path::new(&path);
@@ -288,9 +289,7 @@ impl WarmLspPool {
             security_root = security_boundary(&caller_root, &root);
         }
         let trusted = is_trusted_root(&security_root, &self.trusted_roots);
-        if !trusted && (is_ts_server(&spec) || is_pyright(&spec) || is_rust_analyzer(&spec)) {
-            checked_options(&root, &security_root, &spec, trusted).map_err(unavailable)?;
-        }
+        checked_options(&root, &security_root, &spec, trusted).map_err(unavailable)?;
         Ok(Target {
             caller_root,
             key: (

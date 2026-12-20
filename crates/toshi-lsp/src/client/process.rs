@@ -102,7 +102,7 @@ impl LspClient {
         trusted: bool,
     ) -> io::Result<Self> {
         let start = Instant::now();
-        let env = scrubbed_env_for_spec(security_root, spec, std::env::vars_os());
+        let env = scrubbed_env_for_spec(security_root, spec, trusted, std::env::vars_os());
         // Check the actual pin going to the child, not a second PATH lookup.
         let init_options = checked_options_with_rustc(root, security_root, spec, trusted, || {
             env.iter().any(|(key, _)| key == "RUSTC")

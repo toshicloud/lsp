@@ -9,8 +9,10 @@ use std::{
     thread,
 };
 
-use crate::detect::{ServerSpec, find_on_path, find_on_path_outside};
-use crate::trust::{outside, pyright_safe, pyright_safe_in, rust_cargo_config_safe};
+use crate::detect::{ServerSpec, TrustPolicy, bare_command, find_on_path, find_on_path_outside};
+use crate::trust::{
+    outside, pyright_safe, pyright_safe_in, rust_cargo_config_safe, rust_project_safe,
+};
 use serde_json::{Value, json};
 
 /// Explicit safe allowlist of environment variables forwarded to spawned LSP servers.
@@ -28,7 +30,6 @@ const ALLOWED_EXACT_ENV: &[&str] = &[
     "LC_MONETARY",
     "LC_NUMERIC",
     "LC_TIME",
-    "TMPDIR",
     "TERM",
 ];
 
@@ -43,7 +44,7 @@ const ALLOWED_TOOLCHAIN_DIRS: &[&str] = &[
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "XDG_STATE_HOME",
-    "XDG_RUNTIME_DIR",
+    "TMPDIR",
 ];
 
 pub(crate) fn is_safe_toolchain_dir(root: &Path, value: &OsStr) -> bool {
@@ -114,6 +115,7 @@ pub(crate) fn is_pyright(spec: &ServerSpec) -> bool {
 pub(crate) fn scrubbed_env_for_spec(
     root: &Path,
     spec: &ServerSpec,
+    trusted: bool,
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
 ) -> Vec<(OsString, OsString)> {
     let mut vars = scrubbed_env(root, inherited);
@@ -134,11 +136,31 @@ pub(crate) fn scrubbed_env_for_spec(
             vars.push((key.into(), OsString::new()));
         }
     }
+    if !trusted && is_rust_analyzer(spec) {
+        for (key, value) in [
+            ("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", ""),
+            ("CARGO_NET_OFFLINE", "true"),
+            ("RUSTUP_AUTO_INSTALL", "0"),
+        ] {
+            vars.push((key.into(), value.into()));
+        }
+    }
+    if is_pyright(spec)
+        || spec.language_id == "python"
+        || matches_server(spec, "python")
+        || matches_server(spec, "python3")
+    {
+        vars.push(("PYTHONSAFEPATH".into(), "1".into()));
+        vars.push(("PYTHONNOUSERSITE".into(), "1".into()));
+    }
     if matches_server(spec, "gopls") {
         for (k, v) in [
             ("GOTOOLCHAIN", "local"),
             ("GOPROXY", "off"),
             ("GOSUMDB", "off"),
+            ("CGO_ENABLED", "0"),
+            ("GOVCS", "all:off"),
+            ("GOENV", "off"),
         ] {
             vars.push((k.into(), v.into()));
         }
@@ -248,12 +270,38 @@ pub(crate) fn checked_options_with_rustc(
     trusted: bool,
     has_rustc: impl FnOnce() -> bool,
 ) -> Result<Option<Value>, &'static str> {
-    if !trusted
-        && is_rust_analyzer(spec)
-        && !rust_cargo_config_safe(root, security_root)
-        && !has_rustc()
+    if matches_server(spec, "gopls")
+        && spec.args.iter().any(|arg| {
+            let flag = arg.split('=').next().unwrap_or_default();
+            matches!(flag, "-listen" | "--listen" | "-port" | "--port")
+        })
     {
-        return Err("untrusted workspace: no trusted rustc to override .cargo/config");
+        return Err("gopls must use stdio");
+    }
+    if !trusted {
+        let command = Path::new(&spec.command);
+        if !bare_command(&spec.command)
+            && (!command.is_absolute() || !outside(security_root, command))
+        {
+            return Err("untrusted workspace: unsafe server command");
+        }
+        match spec.trust_policy() {
+            TrustPolicy::RequiresTrust => return Err("untrusted workspace: server requires trust"),
+            TrustPolicy::SafeStatic => return Ok(initialization_options(spec)),
+            TrustPolicy::Hardened => (),
+        }
+        if is_rust_analyzer(spec) {
+            if !rust_cargo_config_safe(root, security_root) {
+                return Err(if has_rustc() {
+                    "untrusted workspace: .cargo/config can run project tools"
+                } else {
+                    "untrusted workspace: no trusted rustc to override .cargo/config"
+                });
+            }
+            if !rust_project_safe(root) {
+                return Err("untrusted workspace: Rust toolchain or analyzer configuration");
+            }
+        }
     }
     if !trusted
         && is_pyright(spec)
@@ -282,6 +330,9 @@ pub(crate) fn options_with_discovery(
             let opts = opts.get_or_insert(Value::Null);
             if is_rust_analyzer(spec) {
                 merge_json_object(opts, &rust_defaults());
+                merge_json_object(opts, &json!({"workspace":{"discoverConfig":null}}));
+                opts["cargo"]["extraEnv"] = json!({});
+                opts["cargo"]["extraArgs"] = json!([]);
             }
             if is_ts_server(spec) {
                 let tsserver = opts["tsserver"]["path"]
@@ -292,7 +343,13 @@ pub(crate) fn options_with_discovery(
                 let path = tsserver
                     .to_str()
                     .ok_or("untrusted workspace: no trusted global tsserver.js found")?;
-                merge_json_object(opts, &json!({"plugins":[], "tsserver":{"path":path}}));
+                merge_json_object(
+                    opts,
+                    &json!({
+                        "plugins":[], "tsserver":{"path":path},
+                        "disableAutomaticTypingAcquisition":true
+                    }),
+                );
             }
         }
     }
