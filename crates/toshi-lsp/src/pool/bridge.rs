@@ -1,4 +1,16 @@
-use super::*;
+//! Public bridge methods share document pins and query deadlines.
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use super::queries::sync_disk;
+use super::{Entry, PoolKey, WarmLspPool, unavailable};
+use crate::client::CALL_HIERARCHY_TIMEOUT;
+use crate::protocol::path_to_file_uri;
+use crate::{
+    DISABLED_REASON, LspBridge, LspCallEdge, LspConfig, LspDiagnosticsState as State,
+    LspDocumentSymbol, LspLocation, LspWorkspaceSymbol,
+};
 
 impl LspBridge for WarmLspPool {
     fn is_enabled(&self, config: &LspConfig) -> bool {
@@ -142,7 +154,7 @@ impl LspBridge for WarmLspPool {
             return 0;
         }
         let start = Instant::now();
-        let mut groups = HashMap::<PoolKey, (Entry, Vec<_>)>::new();
+        let mut groups = BTreeMap::<PoolKey, (Entry, Vec<_>)>::new();
         for &(path, text) in files {
             if start.elapsed() >= timeout {
                 break;
@@ -162,17 +174,12 @@ impl LspBridge for WarmLspPool {
             }
         }
         let mut synced = 0;
-        for (entry, files) in groups.into_values() {
-            if let Some(mut docs) = entry
+        for (entry, mut files) in groups.into_values() {
+            if let Some(docs) = entry
                 .client
                 .documents(timeout.saturating_sub(start.elapsed()))
             {
-                for (uri, language, text) in files {
-                    if start.elapsed() >= timeout || docs.sync(&uri, &language, text).is_none() {
-                        break;
-                    }
-                    synced += 1;
-                }
+                synced += docs.sync_batch(&mut files);
             }
         }
         synced
@@ -214,7 +221,7 @@ impl LspBridge for WarmLspPool {
             Ok(entry) => entry,
             Err(state) => return state,
         };
-        let Some((_docs, uri, version, seq)) = sync_disk(&entry, &target, start, timeout) else {
+        let Some((_pin, uri, version, seq)) = sync_disk(&entry, &target, start, timeout) else {
             return unavailable("document sync failed");
         };
         let remaining = timeout.saturating_sub(start.elapsed());
@@ -238,7 +245,6 @@ impl LspBridge for WarmLspPool {
         let Some(diagnostics) = diagnostics else {
             return unavailable("diagnostics unavailable or timed out");
         };
-        registry.failures.remove(&target.key);
         State::Ready {
             provider: target.key.1,
             provider_epoch: entry.epoch,
@@ -300,17 +306,12 @@ impl LspBridge for WarmLspPool {
         let Ok(entry) = self.acquire(&target, false) else {
             return Vec::new();
         };
-        let Some((docs, uri, _, _)) = sync_disk(&entry, &target, start, timeout) else {
+        let Some((_pin, uri, _, _)) = sync_disk(&entry, &target, start, timeout) else {
             return Vec::new();
         };
         let remaining = timeout.saturating_sub(start.elapsed());
-        entry.client.incoming_call_edges_with_docs(
-            &target.caller_root,
-            &uri,
-            line,
-            character,
-            remaining,
-            Some(&docs),
-        )
+        entry
+            .client
+            .incoming_call_edges(&target.caller_root, &uri, line, character, remaining)
     }
 }

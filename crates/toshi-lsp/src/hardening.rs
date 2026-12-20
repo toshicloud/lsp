@@ -113,6 +113,10 @@ pub(crate) fn configuration_section(spec: &ServerSpec) -> Option<&'static str> {
         Some("rust-analyzer")
     } else if matches_server(spec, "gopls") {
         Some("gopls")
+    } else if matches_server(spec, "vtsls") {
+        Some("vtsls")
+    } else if matches_server(spec, "ty") {
+        Some("ty")
     } else {
         None
     }
