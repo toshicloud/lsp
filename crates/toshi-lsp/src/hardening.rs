@@ -105,7 +105,17 @@ pub(crate) fn is_rust_analyzer(spec: &ServerSpec) -> bool {
 }
 
 pub(crate) fn is_ts_server(spec: &ServerSpec) -> bool {
-    matches_server(spec, "typescript-language-server")
+    matches_server(spec, "typescript-language-server") || matches_server(spec, "vtsls")
+}
+
+pub(crate) fn configuration_section(spec: &ServerSpec) -> Option<&'static str> {
+    if is_rust_analyzer(spec) {
+        Some("rust-analyzer")
+    } else if matches_server(spec, "gopls") {
+        Some("gopls")
+    } else {
+        None
+    }
 }
 
 pub(crate) fn is_pyright(spec: &ServerSpec) -> bool {
@@ -153,6 +163,9 @@ pub(crate) fn scrubbed_env_for_spec(
         vars.push(("PYTHONSAFEPATH".into(), "1".into()));
         vars.push(("PYTHONNOUSERSITE".into(), "1".into()));
     }
+    if matches_server(spec, "ty") {
+        vars.push(("TY_UV".into(), "off".into()));
+    }
     if matches_server(spec, "gopls") {
         for (k, v) in [
             ("GOTOOLCHAIN", "local"),
@@ -161,6 +174,7 @@ pub(crate) fn scrubbed_env_for_spec(
             ("CGO_ENABLED", "0"),
             ("GOVCS", "all:off"),
             ("GOENV", "off"),
+            ("GOMEMLIMIT", "2GiB"),
         ] {
             vars.push((k.into(), v.into()));
         }
@@ -188,7 +202,7 @@ fn merge_json_object(base: &mut Value, override_val: &Value) {
 
 fn rust_defaults() -> Value {
     json!({"cargo":{"buildScripts":{"enable":false}}, "procMacro":{"enable":false},
-           "checkOnSave":false, "check":{"command":""}})
+           "cachePriming":{"enable":false}, "checkOnSave":false, "check":{"command":""}})
 }
 
 pub(crate) fn initialization_options(spec: &ServerSpec) -> Option<Value> {
@@ -196,6 +210,8 @@ pub(crate) fn initialization_options(spec: &ServerSpec) -> Option<Value> {
         rust_defaults()
     } else if is_ts_server(spec) {
         json!({"plugins":[]})
+    } else if matches_server(spec, "gopls") {
+        json!({"directoryFilters":["-**/node_modules","-**/.git","-**/target"]})
     } else {
         return spec.initialization_options.clone();
     };
@@ -270,6 +286,9 @@ pub(crate) fn checked_options_with_rustc(
     trusted: bool,
     has_rustc: impl FnOnce() -> bool,
 ) -> Result<Option<Value>, &'static str> {
+    if crate::detect::query_driver(&spec.args) {
+        return Err("server query drivers are disabled");
+    }
     if matches_server(spec, "gopls")
         && spec.args.iter().any(|arg| {
             let flag = arg.split('=').next().unwrap_or_default();
@@ -322,6 +341,18 @@ pub(crate) fn options_with_discovery(
     discover: impl FnOnce() -> Option<PathBuf>,
 ) -> Result<Option<Value>, &'static str> {
     let mut opts = initialization_options(spec);
+    if is_rust_analyzer(spec) {
+        let options = opts.get_or_insert(Value::Null);
+        merge_json_object(
+            options,
+            &json!({"cachePriming":{"enable":false},"cargo":{}}),
+        );
+        if trusted {
+            options["cargo"]["targetDir"] = json!(true);
+        } else if let Some(cargo) = options["cargo"].as_object_mut() {
+            cargo.remove("targetDir");
+        }
+    }
     if !trusted {
         if is_pyright(spec) && !pyright_safe(root) {
             return Err("untrusted workspace: repo-local pyright pythonPath/venvPath");

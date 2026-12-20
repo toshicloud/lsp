@@ -254,7 +254,7 @@ fn safe_inline_pyright(root: &Path, boundary: &Path, value: &str) -> bool {
     }
 }
 
-fn safe_pyproject(root: &Path, boundary: &Path, text: &str) -> bool {
+pub(crate) fn safe_pyproject(root: &Path, boundary: &Path, text: &str) -> bool {
     // This scanner handles single-line settings only. Do not interpret text
     // inside multiline strings as headers or guess at escaped key names.
     if text.contains(['\\', '\u{feff}']) || text.contains("\"\"\"") || text.contains("'''") {
@@ -343,25 +343,7 @@ pub(crate) fn workspace_root(caller: &Path, file: &Path, language: &str) -> Path
         "typescript" | "typescriptreact" | "javascript" | "javascriptreact"
     );
     let mut tsconfig = None;
-    let markers: &[&str] = match language {
-        "rust" => &["Cargo.toml"],
-        "go" => &["go.mod"],
-        _ if js => &["package.json"],
-        "python" => &[
-            "pyrightconfig.json",
-            "basedpyrightconfig.json",
-            "pyproject.toml",
-        ],
-        _ => &[
-            "Cargo.toml",
-            "tsconfig.json",
-            "package.json",
-            "go.work",
-            "go.mod",
-            "pyproject.toml",
-            "pyrightconfig.json",
-        ],
-    };
+    let markers = crate::detect::root_markers(language);
     let mut nearest = None;
     for dir in file
         .ancestors()

@@ -6,8 +6,8 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crate::{
-    DiagnosticItem, DiagnosticSeverity, LspCallEdge, MAX_SYMBOL_NAME_CHARS, is_safe_lsp_path,
-    sanitize_lsp_single_line,
+    DiagnosticItem, DiagnosticSeverity, DiagnosticTag, LspCallEdge, MAX_SYMBOL_NAME_CHARS,
+    is_safe_lsp_path, sanitize_lsp_single_line,
 };
 use serde_json::Value;
 
@@ -187,6 +187,16 @@ pub fn diagnostics(path: &str, values: &Value) -> Option<Vec<DiagnosticItem>> {
                 column: one_based(&start["character"])?,
                 severity,
                 code,
+                tags: v["tags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|tag| match tag.as_u64()? {
+                        1 => Some(DiagnosticTag::Unnecessary),
+                        2 => Some(DiagnosticTag::Deprecated),
+                        _ => None,
+                    })
+                    .collect(),
                 message: sanitize_lsp_single_line(v["message"].as_str()?, 512),
             })
         })
@@ -209,6 +219,26 @@ pub fn confined_uri(root: &Path, uri: &str) -> Option<String> {
 pub fn call_edge(root: &Path, item: &Value, callee: &str, call: &Value) -> Option<LspCallEdge> {
     let from = &call["from"];
     let caller_path = confined_item(root, from)?;
+    edge(from, caller_path, item, callee, call)
+}
+
+pub(crate) fn outgoing_edge(
+    root: &Path,
+    item: &Value,
+    caller: &str,
+    call: &Value,
+) -> Option<LspCallEdge> {
+    let to = &call["to"];
+    edge(item, caller.to_owned(), to, &confined_item(root, to)?, call)
+}
+
+fn edge(
+    from: &Value,
+    caller_path: String,
+    item: &Value,
+    callee: &str,
+    call: &Value,
+) -> Option<LspCallEdge> {
     if !is_safe_lsp_path(&caller_path) || !is_safe_lsp_path(callee) {
         return None;
     }

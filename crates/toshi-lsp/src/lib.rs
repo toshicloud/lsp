@@ -12,8 +12,11 @@ pub mod pool;
 pub mod protocol;
 mod sanitize;
 pub(crate) mod semantic;
+mod source;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_catalog;
 #[cfg(test)]
 mod tests_reliability;
 #[cfg(test)]
@@ -22,6 +25,8 @@ mod tests_sanitize;
 mod tests_security;
 #[cfg(test)]
 mod tests_semantic;
+#[cfg(test)]
+mod tests_toml_diff;
 pub(crate) mod trust;
 pub mod types;
 
@@ -29,6 +34,7 @@ use std::sync::{Arc, OnceLock};
 
 pub use detect::{ServerCatalog, ServerSpec, parse_server_overrides};
 pub use pool::{LspPoolConfig, WarmLspPool};
+pub use source::resolve_symbol;
 pub use types::*;
 
 pub const ENV_LSP_ENABLED: &str = "TOSHI_LSP";

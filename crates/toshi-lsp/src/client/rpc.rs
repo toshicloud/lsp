@@ -18,7 +18,7 @@ pub(super) struct Rpc {
     next_id: AtomicU64,
     pub(super) push: PushDiagnostics,
     closed: AtomicBool,
-    rust_analyzer_config: Option<Value>,
+    settings: Option<(&'static str, Value)>,
     restrict_python: bool,
     pub(super) progress: Mutex<HashSet<Value>>,
     pub(super) settled: Condvar,
@@ -40,13 +40,13 @@ impl Rpc {
     pub(super) fn new(
         out: mpsc::SyncSender<Value>,
         restrict_python: bool,
-        rust_analyzer_config: Option<Value>,
+        settings: Option<(&'static str, Value)>,
     ) -> Self {
         Self {
             out: Mutex::new(Some(out)),
             next_id: AtomicU64::new(1),
             restrict_python,
-            rust_analyzer_config,
+            settings,
             ..Self::default()
         }
     }
@@ -94,8 +94,13 @@ impl Rpc {
     }
 
     fn configuration(&self, item: &Value) -> Value {
-        match item["section"].as_str() {
-            Some("rust-analyzer") => self.rust_analyzer_config.clone().unwrap_or_default(),
+        let section = item["section"].as_str();
+        if let Some((name, settings)) = &self.settings
+            && section == Some(*name)
+        {
+            return settings.clone();
+        }
+        match section {
             Some("python") if self.restrict_python => json!({"pythonPath":""}),
             Some("pyright" | "basedpyright") if self.restrict_python => json!({}),
             _ => Value::Null,

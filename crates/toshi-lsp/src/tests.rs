@@ -478,6 +478,9 @@ fn shutdown_and_drop_reap_process() {
         let pool = ws.pool("");
         ws.warm(&pool);
         let pid = pool.child_pid().unwrap();
+        #[cfg(not(target_os = "linux"))]
+        assert_ne!(pid, 0);
+        #[cfg(target_os = "linux")]
         let proc_dir = PathBuf::from(format!("/proc/{pid}"));
         #[cfg(target_os = "linux")]
         assert!(proc_dir.exists());
