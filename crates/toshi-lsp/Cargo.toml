@@ -1,0 +1,25 @@
+[package]
+name = "toshi-lsp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Warm headless LSP client pool with server discovery, diagnostics and call hierarchy"
+readme = "README.md"
+keywords = ["lsp", "language-server", "diagnostics", "call-hierarchy"]
+categories = ["development-tools"]
+include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
+
+[features]
+# Lifecycle observations for applications testing their integration.
+test-support = []
+
+[dependencies]
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[lints]
+workspace = true

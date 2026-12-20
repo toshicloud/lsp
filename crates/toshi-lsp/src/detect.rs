@@ -1,0 +1,267 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+
+use crate::LspServerOverride;
+use serde_json::Value;
+
+#[derive(Clone, Debug)]
+pub struct ServerSpec {
+    pub id: String,
+    pub language_id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub extensions: Vec<String>,
+    pub debounce_ms: u64,
+    pub initialization_options: Option<Value>,
+}
+
+pub(crate) fn language(ext: &str) -> &str {
+    match ext {
+        "rs" => "rust",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "typescriptreact",
+        "js" | "mjs" | "cjs" => "javascript",
+        "jsx" => "javascriptreact",
+        "py" | "pyi" => "python",
+        other => other,
+    }
+}
+
+fn strings(value: &Value) -> Option<Vec<String>> {
+    value
+        .as_array()?
+        .iter()
+        .map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+fn valid_command(command: &str, args: &[String]) -> bool {
+    !command.trim().is_empty()
+        && !command.contains('\0')
+        && !args.iter().any(|arg| arg.contains('\0'))
+}
+
+fn parse_spec(value: &Value, ext: Option<&str>) -> Option<ServerSpec> {
+    let command = value["command"].as_str()?.trim();
+    let mut extensions = match ext {
+        Some(key) => vec![key.to_owned()],
+        None => strings(&value["extensions"])?,
+    };
+    for key in &mut extensions {
+        *key = key.trim().trim_start_matches('.').to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+    }
+    let id = value["id"].as_str().unwrap_or(command).trim();
+    if id.is_empty() || extensions.is_empty() {
+        return None;
+    }
+    let args = match value.get("args") {
+        Some(args) => strings(args)?,
+        None => Vec::new(),
+    };
+    if !valid_command(command, &args) {
+        return None;
+    }
+    let initialization_options = value
+        .get("initializationOptions")
+        .or_else(|| value.get("initialization_options"))
+        .filter(|v| !v.is_null())
+        .cloned();
+    Some(ServerSpec {
+        id: id.into(),
+        command: command.into(),
+        extensions,
+        args,
+        language_id: value["language_id"].as_str().unwrap_or_default().into(),
+        debounce_ms: value["debounce_ms"].as_u64().unwrap_or(100),
+        initialization_options,
+    })
+}
+
+pub fn parse_server_overrides(raw: &str) -> Vec<ServerSpec> {
+    match serde_json::from_str(raw) {
+        Ok(Value::Object(map)) => map
+            .iter()
+            .filter_map(|(ext, v)| parse_spec(v, Some(ext)))
+            .collect(),
+        Ok(Value::Array(list)) => list.iter().filter_map(|v| parse_spec(v, None)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn specs_from_config(servers: &BTreeMap<String, LspServerOverride>) -> Vec<ServerSpec> {
+    let separate_js = servers.contains_key("javascript") || servers.contains_key("js");
+    servers
+        .iter()
+        .filter(|(_, server)| valid_command(&server.command, &server.args))
+        .map(|(lang, server)| {
+            let extensions: &[&str] = match lang.as_str() {
+                "rust" | "rs" => &["rs"],
+                "typescript" | "ts" if separate_js => &["ts", "tsx", "mts", "cts"],
+                "typescript" | "ts" => &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
+                "javascript" | "js" => &["js", "jsx", "mjs", "cjs"],
+                "python" | "py" => &["py", "pyi"],
+                other => &[other],
+            };
+            ServerSpec {
+                id: format!("config:{lang}"),
+                language_id: language(extensions[0]).into(),
+                command: server.command.clone(),
+                args: server.args.clone(),
+                extensions: extensions.iter().map(|&ext| ext.into()).collect(),
+                debounce_ms: 150,
+                initialization_options: None,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn find_on_path(root: Option<&Path>, name: &str, paths: &OsStr) -> Option<PathBuf> {
+    env::split_paths(paths).find_map(|dir| {
+        if !dir.is_absolute()
+            || dir.components().any(|c| c == Component::ParentDir)
+            || root
+                .is_some_and(|root| !crate::hardening::is_safe_toolchain_dir(root, dir.as_os_str()))
+        {
+            return None;
+        }
+        let path = dir.join(name);
+        let real = path.canonicalize().ok()?;
+        if root.is_some_and(|root| {
+            !crate::trust::outside(root, &path) || !crate::trust::outside(root, &real)
+        }) {
+            return None;
+        }
+        let meta = path.metadata().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o111 == 0 {
+                return None;
+            }
+        }
+        // Keep argv[0] for multicall shims such as rustup.
+        meta.is_file().then_some(path)
+    })
+}
+
+pub(crate) fn find_on_path_outside(root: &Path, name: &str) -> Option<PathBuf> {
+    find_on_path(Some(root), name, &env::var_os("PATH")?)
+}
+
+const BUILTINS: &[(&[&str], &[&str])] = &[
+    (&["rs"], &["rust-analyzer"]),
+    (
+        &["py", "pyi"],
+        &["basedpyright-langserver", "pyright-langserver"],
+    ),
+    (&["go"], &["gopls"]),
+    (
+        &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"],
+        &["typescript-language-server"],
+    ),
+];
+
+pub struct ServerCatalog {
+    pub overrides: Vec<ServerSpec>,
+    pub allow_path_discovery: bool,
+}
+
+impl ServerCatalog {
+    /// Find installed and explicitly configured commands, without starting servers.
+    /// The root must be canonical so PATH lookup can exclude workspace executables.
+    pub fn detect(&self, root: &Path) -> BTreeMap<String, ServerSpec> {
+        BUILTINS
+            .iter()
+            .flat_map(|(extensions, _)| extensions.iter().copied())
+            .chain(
+                self.overrides
+                    .iter()
+                    .flat_map(|s| s.extensions.iter().map(String::as_str)),
+            )
+            .filter_map(|ext| {
+                let spec = self.resolve_extension(Some(root), ext)?;
+                Some((ext.to_owned(), spec))
+            })
+            .collect()
+    }
+
+    pub fn resolve_with_overrides(
+        &self,
+        path: &Path,
+        config_servers: &BTreeMap<String, LspServerOverride>,
+    ) -> Option<ServerSpec> {
+        self.resolve_with_overrides_for_root(None, path, config_servers)
+    }
+
+    pub(crate) fn resolve_with_overrides_for_root(
+        &self,
+        root: Option<&Path>,
+        path: &Path,
+        config_servers: &BTreeMap<String, LspServerOverride>,
+    ) -> Option<ServerSpec> {
+        if !config_servers.is_empty() {
+            let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+            if let Some(mut spec) = specs_from_config(config_servers)
+                .into_iter()
+                .find(|spec| spec.extensions.contains(&ext))
+            {
+                spec.language_id = language(&ext).into();
+                return Some(spec);
+            }
+        }
+        self.resolve_for_root(root, path)
+    }
+
+    pub fn resolve(&self, path: &Path) -> Option<ServerSpec> {
+        self.resolve_for_root(None, path)
+    }
+
+    fn resolve_for_root(&self, root: Option<&Path>, path: &Path) -> Option<ServerSpec> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        self.resolve_extension(root, &ext)
+    }
+
+    fn resolve_extension(&self, root: Option<&Path>, ext: &str) -> Option<ServerSpec> {
+        if let Some(found) = self
+            .overrides
+            .iter()
+            .find(|spec| spec.extensions.iter().any(|e| e == ext))
+        {
+            let mut spec = found.clone();
+            if spec.language_id.is_empty() {
+                spec.language_id = language(ext).into();
+            }
+            return Some(spec);
+        }
+        if !self.allow_path_discovery {
+            return None;
+        }
+        let (_, names) = BUILTINS
+            .iter()
+            .find(|(extensions, _)| extensions.contains(&ext))?;
+        names.iter().find_map(|&id| {
+            let command = find_on_path(root, id, &env::var_os("PATH")?)?
+                .to_str()?
+                .to_owned();
+            let args = if id.ends_with("server") {
+                vec!["--stdio".into()]
+            } else {
+                Vec::new()
+            };
+            Some(ServerSpec {
+                id: id.into(),
+                language_id: language(ext).into(),
+                command,
+                args,
+                extensions: vec![ext.into()],
+                debounce_ms: 150,
+                initialization_options: None,
+            })
+        })
+    }
+}

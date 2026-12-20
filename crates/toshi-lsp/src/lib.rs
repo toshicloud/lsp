@@ -1,0 +1,77 @@
+//! Keep language servers warm across diagnostics and semantic queries.
+//!
+//! Create a [WarmLspPool] and import [LspBridge] for its query methods.
+//! For one-shot queries, call [WarmLspPool::ensure_ready] before querying.
+
+#![deny(unsafe_code)]
+
+pub mod client;
+pub mod detect;
+pub(crate) mod hardening;
+pub mod pool;
+pub mod protocol;
+mod sanitize;
+pub(crate) mod semantic;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_reliability;
+#[cfg(test)]
+mod tests_security;
+#[cfg(test)]
+mod tests_semantic;
+pub(crate) mod trust;
+pub mod types;
+
+use std::sync::{Arc, OnceLock};
+
+pub use detect::{ServerCatalog, ServerSpec, parse_server_overrides};
+pub use pool::{LspPoolConfig, WarmLspPool};
+pub use types::*;
+
+pub const ENV_LSP_ENABLED: &str = "TOSHI_LSP";
+pub const ENV_LSP_SERVERS: &str = "TOSHI_LSP_SERVERS";
+pub const ENV_LSP_TRUSTED_ROOTS: &str = "TOSHI_LSP_TRUSTED_ROOTS";
+
+pub fn is_truthy_env(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+pub fn is_falsy_env(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+pub fn parse_lsp_enabled_env(raw: Option<&str>) -> bool {
+    match raw {
+        None => true,
+        Some(value) if is_falsy_env(value) => false,
+        Some(value) if is_truthy_env(value) => true,
+        Some(_) => true,
+    }
+}
+
+pub fn lsp_enabled_from_env() -> bool {
+    parse_lsp_enabled_env(std::env::var(ENV_LSP_ENABLED).ok().as_deref())
+}
+
+static LSP_POOL: OnceLock<Arc<WarmLspPool>> = OnceLock::new();
+
+/// The process-wide pool, configured from the environment on first use.
+pub fn shared_lsp_pool() -> Arc<WarmLspPool> {
+    LSP_POOL
+        .get_or_init(|| Arc::new(WarmLspPool::from_env()))
+        .clone()
+}
+
+/// Shut down the process-wide pool without creating it. Shutdown is terminal.
+pub fn shutdown_if_started() {
+    if let Some(pool) = LSP_POOL.get() {
+        pool.shutdown();
+    }
+}
