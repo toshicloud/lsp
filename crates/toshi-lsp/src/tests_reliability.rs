@@ -650,7 +650,8 @@ fn framing_skips_bounded_banners_and_reads_large_bodies_incrementally() {
 fn null_severity_survives_push_and_pull_and_null_id_is_a_notification() {
     for mode in ["push-null", "pull-null"] {
         let dir = Fixture::new();
-        let client = LspClient::spawn(&dir.0, &dir.server("mock", mode), WAIT).unwrap();
+        let client =
+            LspClient::spawn_for_root(&dir.0, &dir.server("mock", mode), WAIT, true).unwrap();
         let uri = path_to_file_uri(&dir.0.join("file.py"));
         let (version, seq) = client
             .documents(WAIT)
@@ -669,7 +670,7 @@ fn null_severity_survives_push_and_pull_and_null_id_is_a_notification() {
 #[test]
 fn initialization_failure_reports_only_sanitized_stderr_tail() {
     let dir = Fixture::new();
-    let error = LspClient::spawn(&dir.0, &dir.server("mock", "crash"), WAIT)
+    let error = LspClient::spawn_for_root(&dir.0, &dir.server("mock", "crash"), WAIT, true)
         .err()
         .expect("server crashed")
         .to_string();
@@ -684,7 +685,8 @@ fn initialization_failure_reports_only_sanitized_stderr_tail() {
 #[test]
 fn shutdown_kills_group_even_when_alive_reaped_the_leader() {
     let dir = Fixture::new();
-    let client = LspClient::spawn(&dir.0, &dir.server("mock", "orphan"), WAIT).unwrap();
+    let client =
+        LspClient::spawn_for_root(&dir.0, &dir.server("mock", "orphan"), WAIT, true).unwrap();
     let start = Instant::now();
     while !client.reaped() && start.elapsed() < WAIT {
         client.alive();
