@@ -6,27 +6,62 @@ methods on `WarmLspPool`.
 
 ```rust,no_run
 use std::time::Duration;
-use toshi_lsp::{LspBridge, LspConfig, WarmLspPool};
+use toshi_lsp::{LspBridge, QueryOptions, WarmLspPool};
 
-fn main() -> Result<(), String> {
+fn main() {
     let pool = WarmLspPool::from_env();
-    let config = LspConfig::default();
+    let opts = QueryOptions::default().with_timeout(Duration::from_secs(5)).with_wait_ready(true);
     let root = ".";
     let file = "src/lib.rs";
-    pool.ensure_ready(root, file, &config)?;
-    let result = pool.warm_diagnostics(root, file, Duration::from_secs(5), false);
+    let result = pool.warm_diagnostics(root, file, &opts);
     println!("{result:?}");
     pool.shutdown();
-    Ok(())
 }
 ```
 
-Semantic queries can start a server but return empty results while it warms.
-Incoming calls and document synchronization only use warm servers. Input
+By default semantic queries start a cold provider and report `Warming`.
+Use `with_wait_ready(true)` to wait within the query budget or
+`with_trigger_warm(false)` for a warm-only query. Document synchronization
+never launches a server. Input
 positions are zero-based lines and UTF-16 columns. Location and symbol results
 use one-based lines and zero-based UTF-16 columns; diagnostic lines and columns
 are both one-based.
 
+## Migrating from 0.1
+
+- Pass `&QueryOptions` instead of positional timeouts, trigger flags, caps
+  and `*_with_config` variants. For example, replace
+  `pool.warm_diagnostics(root, file, timeout, true)` with
+  `pool.warm_diagnostics(root, file, &QueryOptions::default().with_timeout(timeout))`.
+- Semantic methods now return `LspQueryState<T>`. Match `Ready(items)`,
+  `Warming` and `Unavailable(reason)` separately, with a wildcard for future
+  variants. `Ready(None)` means no hover; a timeout is unavailable. Use
+  `as_ready()` to borrow or `map()` to transform a result. Standalone client
+  semantic methods and `ensure_ready` now return `Result<_, LspError>`.
+- Use `LspBridge` for `restart`, `notify_files_changed`, `close_documents`
+  and `resolve_symbol`. Supply `&QueryOptions` as the last argument.
+- Construct pool settings with `LspPoolConfig::default()` or `from_env()`
+  and `with_*` methods. Use `pool.status()` to inspect client generations,
+  languages, PIDs, idle durations, pending launches and sampled memory.
+  `with_max_total_rss_bytes` enables soft LRU eviction on Linux. Only
+  provider leaders are sampled, not descendants. Other platforms ignore it.
+- A trusted host may supply `with_spawn_hook(Arc::new(my_hook))`. The
+  `SpawnHook` receives a `SpawnContext` and mutable `CommandSpec` after trust
+  checks and environment filtering. Preserve protocol stdio and return an
+  error to veto a launch. The child starts with only the supplied environment.
+  Linux no-new-privileges remains active; setuid-based wrappers cannot elevate.
+
+For example, with `use toshi_lsp::{LspBridge, LspQueryState, QueryOptions};`:
+
+```rust,ignore
+let opts = QueryOptions::default().with_max_results(10).with_include_declaration(false);
+match pool.find_references(root, file, 0, 0, &opts) {
+    LspQueryState::Ready(items) => println!("{} references", items.len()),
+    LspQueryState::Warming => println!("retry when ready"),
+    LspQueryState::Unavailable(reason) => eprintln!("{reason:?}"),
+    _ => {}
+}
+```
 ## Configuration and trust
 
 - `WarmLspPool::from_env()` enables discovery by default. Set `TOSHI_LSP=0` to

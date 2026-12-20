@@ -1,3 +1,4 @@
+//! Server selection by file extension and language ID.
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
@@ -6,14 +7,23 @@ use std::path::{Component, Path, PathBuf};
 use crate::LspServerOverride;
 use serde_json::Value;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
+#[non_exhaustive]
+/// Launch settings and file associations for a server.
 pub struct ServerSpec {
+    /// Stable server ID.
     pub id: String,
+    /// Language identifier sent with opened documents.
     pub language_id: String,
+    /// Executable name or absolute path.
     pub command: String,
+    /// Arguments passed directly to the executable.
     pub args: Vec<String>,
+    /// File extensions without leading dots.
     pub extensions: Vec<String>,
+    /// Diagnostic settling time in milliseconds.
     pub debounce_ms: u64,
+    /// Additional initialization settings, subject to workspace policy.
     pub initialization_options: Option<Value>,
 }
 
@@ -138,6 +148,7 @@ fn parse_spec(value: &Value, ext: Option<&str>) -> Option<ServerSpec> {
     })
 }
 
+/// Parse host-provided JSON overrides by extension.
 pub fn parse_server_overrides(raw: &str) -> Vec<ServerSpec> {
     match serde_json::from_str(raw) {
         Ok(Value::Object(map)) => map
@@ -149,6 +160,7 @@ pub fn parse_server_overrides(raw: &str) -> Vec<ServerSpec> {
     }
 }
 
+/// Translate per-language configuration into catalog entries.
 pub fn specs_from_config(servers: &BTreeMap<String, LspServerOverride>) -> Vec<ServerSpec> {
     let separate_js = servers.contains_key("javascript") || servers.contains_key("js");
     servers
@@ -347,8 +359,11 @@ pub(crate) fn query_driver(args: &[String]) -> bool {
     })
 }
 
+/// Ordered overrides and optional built-in discovery.
 pub struct ServerCatalog {
+    /// Overrides checked before built-in servers.
     pub overrides: Vec<ServerSpec>,
+    /// Whether built-in servers may be resolved through PATH.
     pub allow_path_discovery: bool,
 }
 
@@ -373,6 +388,7 @@ impl ServerCatalog {
             .collect()
     }
 
+    /// Resolve a document with additional per-language overrides.
     pub fn resolve_with_overrides(
         &self,
         path: &Path,
@@ -400,6 +416,7 @@ impl ServerCatalog {
         self.resolve_for_root(root, path)
     }
 
+    /// Look up a document without workspace exclusion. Prefer `resolve_for_root` for launches.
     pub fn resolve(&self, path: &Path) -> Option<ServerSpec> {
         self.resolve_for_root(None, path)
     }

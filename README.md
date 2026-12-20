@@ -3,8 +3,7 @@
 Keep language servers running between queries without an editor. The
 [toshi-lsp library](crates/toshi-lsp) syncs documents, handles push and pull
 diagnostics, and queries definitions, references, hover text, document symbols
-and incoming calls. The [toshi-lsp CLI](crates/toshi-lsp-cli) runs one query
-per invocation and prints JSON.
+and incoming calls. The [toshi-lsp CLI](crates/toshi-lsp-cli) supports one-shot JSON queries, a warm Unix socket daemon and an MCP stdio server.
 
 Install a language server on `PATH`: rust-analyzer, gopls, basedpyright or
 pyright, or typescript-language-server. No servers are bundled.
@@ -14,32 +13,37 @@ pyright, or typescript-language-server. No servers are bundled.
 ```sh
 cargo run --bin toshi-lsp -- detect .
 cargo run --bin toshi-lsp -- diagnostics . crates/toshi-lsp/src/lib.rs
-cargo run --bin toshi-lsp -- symbols . crates/toshi-lsp/src/pool.rs
+cargo run --bin toshi-lsp -- symbols . crates/toshi-lsp/src/pool/mod.rs
 ```
 
 ## Library
 
 ```rust,no_run
 use std::time::Duration;
-use toshi_lsp::{LspBridge, LspConfig, WarmLspPool};
+use toshi_lsp::{LspBridge, QueryOptions, WarmLspPool};
 
-fn main() -> Result<(), String> {
+fn main() {
     let pool = WarmLspPool::from_env();
-    let config = LspConfig::default();
+    let opts = QueryOptions::default().with_timeout(Duration::from_secs(5)).with_wait_ready(true);
     let root = ".";
     let file = "src/lib.rs";
-    pool.ensure_ready(root, file, &config)?;
-    let result = pool.warm_diagnostics(root, file, Duration::from_secs(5), false);
+    let result = pool.warm_diagnostics(root, file, &opts);
     println!("{result:?}");
     pool.shutdown();
-    Ok(())
 }
 ```
 
 Use the same pool for subsequent queries. In a latency-sensitive application,
-skip the blocking `ensure_ready` call and pass `true` to `warm_diagnostics` to
+omit `.with_wait_ready(true)` to
 start a cold provider in the background. A warming or unavailable provider is
 not a clean diagnostics result.
+
+## Upgrading to 0.2
+
+Queries take `QueryOptions` and return explicit readiness states. See the
+[library migration guide](crates/toshi-lsp/README.md#migrating-from-01)
+and [CLI output and daemon examples](crates/toshi-lsp-cli/README.md).
+The CLI now prints tagged results instead of bare arrays or null.
 
 ## Development
 

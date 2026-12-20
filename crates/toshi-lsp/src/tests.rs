@@ -133,13 +133,26 @@ impl Workspace {
     }
     fn warm(&self, pool: &WarmLspPool) {
         assert!(matches!(
-            pool.warm_diagnostics(self.root(), CALLEE, WAIT, true),
+            pool.warm_diagnostics(
+                self.root(),
+                CALLEE,
+                &crate::QueryOptions::default()
+                    .with_timeout(WAIT)
+                    .with_trigger_warm(true)
+            ),
             State::Warming { .. }
         ));
         assert!(pool.wait_for_start());
     }
     fn diagnostics(&self, pool: &WarmLspPool, config: &LspConfig) -> Vec<DiagnosticItem> {
-        match pool.warm_diagnostics_with_config(self.root(), CALLER, WAIT, false, config) {
+        match pool.warm_diagnostics(
+            self.root(),
+            CALLER,
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(false)
+                .with_config(config),
+        ) {
             State::Ready { diagnostics, .. } => diagnostics,
             other => panic!("expected diagnostics, got {other:?}"),
         }
@@ -207,7 +220,13 @@ fn warm_diagnostics_follow_edits_and_respect_opt_out() {
     assert!(ws.diagnostics(&pool, &config).is_empty());
     ws.write("notes.txt", "TYPE_ERROR");
     assert!(matches!(
-        pool.warm_diagnostics(ws.root(), "notes.txt", WAIT, false),
+        pool.warm_diagnostics(
+            ws.root(),
+            "notes.txt",
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(false)
+        ),
         State::Unavailable { .. }
     ));
     let disabled = LspConfig {
@@ -216,7 +235,14 @@ fn warm_diagnostics_follow_edits_and_respect_opt_out() {
     };
     ws.write(CALLER, "  TYPE_ERROR\n");
     assert_eq!(
-        pool.warm_diagnostics_with_config(ws.root(), CALLER, WAIT, true, &disabled),
+        pool.warm_diagnostics(
+            ws.root(),
+            CALLER,
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true)
+                .with_config(&disabled)
+        ),
         State::Unavailable {
             reason: DISABLED_REASON.into()
         }
@@ -233,7 +259,14 @@ fn disabled_session_never_warms_cold_pool() {
     };
     for trigger in [false, true] {
         assert_eq!(
-            pool.warm_diagnostics_with_config(ws.root(), CALLER, WAIT, trigger, &config),
+            pool.warm_diagnostics(
+                ws.root(),
+                CALLER,
+                &crate::QueryOptions::default()
+                    .with_timeout(WAIT)
+                    .with_trigger_warm(trigger)
+                    .with_config(&config)
+            ),
             State::Unavailable {
                 reason: DISABLED_REASON.into()
             }
@@ -297,7 +330,14 @@ fn unset_and_explicit_disable_leave_the_pool_dormant() {
         }));
         ws.write(CALLER, "OK");
         assert_eq!(
-            pool.warm_diagnostics_with_config(ws.root(), CALLER, WAIT, true, &config),
+            pool.warm_diagnostics(
+                ws.root(),
+                CALLER,
+                &crate::QueryOptions::default()
+                    .with_timeout(WAIT)
+                    .with_trigger_warm(true)
+                    .with_config(&config)
+            ),
             State::Unavailable {
                 reason: DISABLED_REASON.into()
             }
@@ -338,7 +378,14 @@ fn user_config_warms_verifies_and_enriches_without_env_opt_in() {
     assert!(!pool.reaper_started());
     ws.write(CALLER, "function invoke() {\n  greet(x);\n}\n// OK\n");
     assert_eq!(
-        pool.warm_diagnostics_with_config(ws.root(), CALLER, WAIT, true, &config),
+        pool.warm_diagnostics(
+            ws.root(),
+            CALLER,
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true)
+                .with_config(&config)
+        ),
         State::Warming {
             server: "config:typescript".into()
         }
@@ -360,7 +407,7 @@ fn user_config_warms_verifies_and_enriches_without_env_opt_in() {
             server.args.push("--pull".into());
         }
         assert!(
-            matches!(pool.warm_diagnostics_with_config(ws.root(), CALLEE, WAIT, false, &other),
+            matches!(pool.warm_diagnostics(ws.root(), CALLEE, &crate::QueryOptions::default().with_timeout(WAIT).with_trigger_warm(false).with_config(&other)),
             State::Unavailable { reason } if reason == "server cold")
         );
     }
@@ -382,7 +429,14 @@ fn patch_publishes_both_files_before_first_pull() {
     for (path, text) in files {
         ws.write(path, text);
     }
-    assert_eq!(pool.sync_warm_documents(ws.root(), &files, WAIT), 2);
+    assert_eq!(
+        pool.sync_warm_documents(
+            ws.root(),
+            &files,
+            &crate::QueryOptions::default().with_timeout(WAIT)
+        ),
+        2
+    );
     assert!(ws.diagnostics(&pool, &LspConfig::default()).is_empty());
 }
 
@@ -411,26 +465,57 @@ fn warming_and_missing_are_not_clean() {
     let ws = Workspace::new();
     let pool = ws.pool("--slow-init");
     ws.write(CALLER, "OK");
-    assert!(pool.incoming_call_edges(ws.root(), CALLER, 0, 0).is_empty());
+    assert!(matches!(
+        pool.incoming_call_edges(
+            ws.root(),
+            CALLER,
+            0,
+            0,
+            &crate::QueryOptions::default().with_trigger_warm(false)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
     assert_eq!(
-        pool.sync_warm_documents(ws.root(), &[(CALLER, "OK")], WAIT),
+        pool.sync_warm_documents(
+            ws.root(),
+            &[(CALLER, "OK")],
+            &crate::QueryOptions::default().with_timeout(WAIT)
+        ),
         0
     );
     assert!(!pool.wait_for_start());
     assert!(!pool.reaper_started());
     assert_eq!(
-        pool.warm_diagnostics(ws.root(), CALLER, WAIT, true),
+        pool.warm_diagnostics(
+            ws.root(),
+            CALLER,
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true)
+        ),
         State::Warming {
             server: "mock".into()
         }
     );
     assert!(matches!(
-        pool.warm_diagnostics(ws.root(), CALLER, WAIT, true),
+        pool.warm_diagnostics(
+            ws.root(),
+            CALLER,
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true)
+        ),
         State::Warming { .. }
     ));
     ws.write("a.txt", "OK");
     assert_eq!(
-        pool.warm_diagnostics(ws.root(), "a.txt", WAIT, true),
+        pool.warm_diagnostics(
+            ws.root(),
+            "a.txt",
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true)
+        ),
         State::Unavailable {
             reason: "no language server".into()
         }
@@ -446,8 +531,16 @@ fn hierarchy_honors_remaining_budget() {
     ws.warm(&pool);
     for timeout in [Duration::ZERO, Duration::from_millis(10)] {
         let start = std::time::Instant::now();
-        let edges = pool.incoming_call_edges_with_timeout(ws.root(), CALLEE, 0, 9, timeout);
-        assert!(edges.is_empty());
+        let edges = pool.incoming_call_edges(
+            ws.root(),
+            CALLEE,
+            0,
+            9,
+            &crate::QueryOptions::default()
+                .with_timeout(timeout)
+                .with_trigger_warm(false),
+        );
+        assert!(matches!(edges, crate::LspQueryState::Unavailable(_)));
         assert!(start.elapsed() < Duration::from_millis(120));
     }
 }
@@ -461,7 +554,19 @@ fn hierarchy_reports_live_callers_and_rejects_outside_edges() {
 }
 
 fn assert_live_hierarchy(ws: &Workspace, pool: Arc<WarmLspPool>, config: &LspConfig) {
-    let mut edges = pool.incoming_call_edges_with_config(ws.root(), CALLEE, 0, 9, WAIT, config);
+    let mut edges = pool
+        .incoming_call_edges(
+            ws.root(),
+            CALLEE,
+            0,
+            9,
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(false)
+                .with_config(config),
+        )
+        .into_option()
+        .unwrap();
     assert_eq!(edges.len(), 1);
     let edge = edges.pop().unwrap();
     assert_eq!((edge.caller_line, edge.callee_line), (2, 1));
@@ -504,12 +609,18 @@ fn rejects_escapes_and_backs_off_crashes() {
     }
     let pool = ws.pool("--crash");
     assert!(matches!(
-        pool.warm_diagnostics(ws.root(), CALLER, WAIT, true),
+        pool.warm_diagnostics(
+            ws.root(),
+            CALLER,
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true)
+        ),
         State::Warming { .. }
     ));
     assert!(!pool.wait_for_start());
     assert!(
-        matches!(pool.warm_diagnostics(ws.root(),CALLER,WAIT,true),State::Unavailable{reason} if reason.contains("cooldown"))
+        matches!(pool.warm_diagnostics(ws.root(), CALLER, &crate::QueryOptions::default().with_timeout(WAIT).with_trigger_warm(true)),State::Unavailable{reason} if reason.contains("cooldown"))
     );
     assert_eq!(
         fs::read_to_string(ws.dir.join("starts")).unwrap(),

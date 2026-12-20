@@ -227,10 +227,28 @@ fn explicit_definitions_warm_lazily_and_confine_all_location_shapes() {
     let ws = Workspace::new();
     let pool = ws.pool("mock", "");
     let config = LspConfig::default();
-    let query = |line| pool.goto_definition(ws.root(), SOURCE, line, 9, &config);
-    assert!(pool.incoming_call_edges(ws.root(), SOURCE, 1, 5).is_empty());
+    let query = |line| {
+        pool.goto_definition(
+            ws.root(),
+            SOURCE,
+            line,
+            9,
+            &crate::QueryOptions::default().with_config(&config),
+        )
+    };
+    assert!(matches!(
+        pool.incoming_call_edges(
+            ws.root(),
+            SOURCE,
+            1,
+            5,
+            &crate::QueryOptions::default().with_trigger_warm(false)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
     assert!(!pool.reaper_started());
-    assert!(query(0).is_empty());
+    assert_eq!(query(0), crate::LspQueryState::Warming);
+    let query = |line| query(line).into_option().unwrap();
     assert!(pool.reaper_started());
     assert!(pool.wait_for_start());
     assert_eq!(
@@ -262,8 +280,17 @@ fn semantic_paths_preserve_repeated_spaces_and_reject_bidi_instead_of_renaming()
         fs::write(ws.0.join(name), "pass").unwrap();
     }
     let pool = ws.pool("mock", "");
-    let query = |line| pool.goto_definition(ws.root(), SOURCE, line, 9, &LspConfig::default());
-    assert!(query(4).is_empty());
+    let query = |line| {
+        pool.goto_definition(
+            ws.root(),
+            SOURCE,
+            line,
+            9,
+            &crate::QueryOptions::default().with_config(&LspConfig::default()),
+        )
+    };
+    assert_eq!(query(4), crate::LspQueryState::Warming);
+    let query = |line| query(line).into_option().unwrap();
     assert!(pool.wait_for_start());
     assert_eq!(query(4)[0].path, "my  module.py");
     assert!(query(5).is_empty());
@@ -284,10 +311,22 @@ fn references_are_bounded_and_pyright_edges_use_the_synced_utf16_identifier() {
     .unwrap();
     let pool = ws.pool("pyright-langserver", "");
     let config = LspConfig::default();
-    let refs = |include, cap| pool.find_references(ws.root(), SOURCE, 1, 5, include, cap, &config);
-    assert!(refs(true, 0).is_empty());
+    let refs = |include, cap| {
+        pool.find_references(
+            ws.root(),
+            SOURCE,
+            1,
+            5,
+            &crate::QueryOptions::default()
+                .with_include_declaration(include)
+                .with_max_results(cap)
+                .with_config(&config),
+        )
+    };
+    assert_eq!(refs(true, 0), crate::LspQueryState::Ready(vec![]));
     assert!(!pool.reaper_started());
-    assert!(refs(true, 2).is_empty());
+    assert_eq!(refs(true, 2), crate::LspQueryState::Warming);
+    let refs = |include, cap| refs(include, cap).into_option().unwrap();
     assert!(pool.wait_for_start());
     assert_eq!(refs(true, 2), refs(false, 99)[..2]);
     assert_eq!(refs(true, usize::MAX).len(), MAX_LSP_QUERY_ITEMS);
@@ -306,7 +345,15 @@ fn references_are_bounded_and_pyright_edges_use_the_synced_utf16_identifier() {
         callee_symbol: "$f_42".into(),
     };
     assert_eq!(
-        pool.incoming_call_edges(ws.root(), SOURCE, 1, 5),
+        pool.incoming_call_edges(
+            ws.root(),
+            SOURCE,
+            1,
+            5,
+            &crate::QueryOptions::default().with_trigger_warm(false)
+        )
+        .into_option()
+        .unwrap(),
         [edge("caller file.py", 5), edge(SOURCE, 4)]
     );
     // The standalone client has the map in open_docs, rather than leased by sync_disk.
@@ -316,7 +363,9 @@ fn references_are_bounded_and_pyright_edges_use_the_synced_utf16_identifier() {
         .unwrap()
         .sync(&ws.uri(), "python", "\n🦀   other()")
         .unwrap();
-    let edges = client.incoming_call_edges(&ws.0, &ws.uri(), 1, 5, WAIT);
+    let edges = client
+        .incoming_call_edges(&ws.0, &ws.uri(), 1, 5, WAIT)
+        .unwrap();
     assert_eq!(edges[0].callee_symbol, "other");
 }
 
@@ -324,8 +373,17 @@ fn references_are_bounded_and_pyright_edges_use_the_synced_utf16_identifier() {
 fn hover_formats_marked_strings_sanitizes_and_syncs_disk_changes() {
     let ws = Workspace::new();
     let pool = ws.pool("mock", "");
-    let query = |line| pool.hover_info(ws.root(), SOURCE, line, 0, &LspConfig::default());
-    assert_eq!(query(0), None);
+    let query = |line| {
+        pool.hover_info(
+            ws.root(),
+            SOURCE,
+            line,
+            0,
+            &crate::QueryOptions::default().with_config(&LspConfig::default()),
+        )
+    };
+    assert_eq!(query(0), crate::LspQueryState::Warming);
+    let query = |line| query(line).into_option().unwrap();
     assert!(pool.wait_for_start());
     assert_eq!(query(0).as_deref(), Some("**hi**\nnext"));
     assert_eq!(query(1).as_deref(), Some("```python\nx = 1\n```"));
@@ -348,11 +406,19 @@ fn hover_formats_marked_strings_sanitizes_and_syncs_disk_changes() {
 fn symbols_preserve_depth_first_containers_ranges_and_confine_flat_locations() {
     let ws = Workspace::new();
     let pool = ws.pool("mock", "");
-    let query =
-        |file: &str, cap| pool.document_symbols(ws.root(), file, cap, &LspConfig::default());
-    assert!(query(SOURCE, 0).is_empty());
+    let query = |file: &str, cap| {
+        pool.document_symbols(
+            ws.root(),
+            file,
+            &crate::QueryOptions::default()
+                .with_max_results(cap)
+                .with_config(&LspConfig::default()),
+        )
+    };
+    assert_eq!(query(SOURCE, 0), crate::LspQueryState::Ready(vec![]));
     assert!(!pool.reaper_started());
-    assert!(query(SOURCE, 4).is_empty());
+    assert_eq!(query(SOURCE, 4), crate::LspQueryState::Warming);
+    let query = |file: &str, cap| query(file, cap).into_option().unwrap();
     assert!(pool.wait_for_start());
     let items = query(SOURCE, 4);
     assert_eq!(items.len(), 4);
@@ -385,30 +451,91 @@ fn symbols_preserve_depth_first_containers_ranges_and_confine_flat_locations() {
     assert_eq!(flat[0].container_name.as_deref(), Some("top level"));
 }
 
-fn assert_empty(pool: &WarmLspPool, root: &str, path: &str, config: &LspConfig) {
-    assert!(pool.goto_definition(root, path, 0, 9, config).is_empty());
-    assert!(
-        pool.goto_type_definition(root, path, 0, 9, config)
-            .is_empty()
-    );
-    assert!(
-        pool.goto_implementation(root, path, 0, 9, config)
-            .is_empty()
-    );
-    assert!(
-        pool.outgoing_call_edges(root, path, 0, 9, config)
-            .is_empty()
-    );
-    assert!(
-        pool.workspace_symbols(root, path, "name", 1, config)
-            .is_empty()
-    );
-    assert!(
-        pool.find_references(root, path, 1, 5, false, 1, config)
-            .is_empty()
-    );
-    assert_eq!(pool.hover_info(root, path, 0, 0, config), None);
-    assert!(pool.document_symbols(root, path, 1, config).is_empty());
+fn assert_unavailable(pool: &WarmLspPool, root: &str, path: &str, config: &LspConfig) {
+    assert!(matches!(
+        pool.goto_definition(
+            root,
+            path,
+            0,
+            9,
+            &crate::QueryOptions::default().with_config(config)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
+    assert!(matches!(
+        pool.goto_type_definition(
+            root,
+            path,
+            0,
+            9,
+            &crate::QueryOptions::default().with_config(config)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
+    assert!(matches!(
+        pool.goto_implementation(
+            root,
+            path,
+            0,
+            9,
+            &crate::QueryOptions::default().with_config(config)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
+    assert!(matches!(
+        pool.outgoing_call_edges(
+            root,
+            path,
+            0,
+            9,
+            &crate::QueryOptions::default().with_config(config)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
+    assert!(matches!(
+        pool.workspace_symbols(
+            root,
+            path,
+            "name",
+            &crate::QueryOptions::default()
+                .with_max_results(1)
+                .with_config(config)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
+    assert!(matches!(
+        pool.find_references(
+            root,
+            path,
+            1,
+            5,
+            &crate::QueryOptions::default()
+                .with_include_declaration(false)
+                .with_max_results(1)
+                .with_config(config)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
+    assert!(matches!(
+        pool.hover_info(
+            root,
+            path,
+            0,
+            0,
+            &crate::QueryOptions::default().with_config(config)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
+    assert!(matches!(
+        pool.document_symbols(
+            root,
+            path,
+            &crate::QueryOptions::default()
+                .with_max_results(1)
+                .with_config(config)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
 }
 
 #[test]
@@ -416,10 +543,28 @@ fn absent_capabilities_never_send_unsupported_requests() {
     let ws = Workspace::new();
     let pool = ws.pool("mock", "absent");
     let config = LspConfig::default();
-    assert_eq!(pool.hover_info(ws.root(), SOURCE, 0, 0, &config), None);
+    assert_eq!(
+        pool.hover_info(
+            ws.root(),
+            SOURCE,
+            0,
+            0,
+            &crate::QueryOptions::default().with_config(&config)
+        ),
+        crate::LspQueryState::Warming
+    );
     assert!(pool.wait_for_start());
-    assert_empty(&pool, ws.root(), SOURCE, &config);
-    assert!(pool.incoming_call_edges(ws.root(), SOURCE, 1, 5).is_empty());
+    assert_unavailable(&pool, ws.root(), SOURCE, &config);
+    assert!(matches!(
+        pool.incoming_call_edges(
+            ws.root(),
+            SOURCE,
+            1,
+            5,
+            &crate::QueryOptions::default().with_trigger_warm(false)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
     pool.shutdown();
     assert_eq!(ws.requests(), "");
 }
@@ -433,8 +578,8 @@ fn disabled_escaping_and_unsafe_workspaces_never_start_the_reaper() {
         ..Default::default()
     };
     let pool = ws.pool("mock", "");
-    assert_empty(&pool, ws.root(), SOURCE, &disabled);
-    assert_empty(&pool, ws.root(), "escape.py", &config);
+    assert_unavailable(&pool, ws.root(), SOURCE, &disabled);
+    assert_unavailable(&pool, ws.root(), "escape.py", &config);
     assert!(!pool.reaper_started());
     fs::write(
         ws.0.join("pyrightconfig.json"),
@@ -442,13 +587,13 @@ fn disabled_escaping_and_unsafe_workspaces_never_start_the_reaper() {
     )
     .unwrap();
     let pyright = ws.pool("pyright-langserver", "");
-    assert_empty(&pyright, ws.root(), SOURCE, &config);
+    assert_unavailable(&pyright, ws.root(), SOURCE, &config);
     assert!(!pyright.reaper_started());
     // No installation is outside this security boundary, even on hosts with global tsc.
     #[cfg(unix)]
     {
         let ts = ws.pool("typescript-language-server", "");
-        assert_empty(&ts, "/", ws.0.join("file.ts").to_str().unwrap(), &config);
+        assert_unavailable(&ts, "/", ws.0.join("file.ts").to_str().unwrap(), &config);
         assert!(!ts.reaper_started());
     }
     assert_eq!(ws.requests(), "");
@@ -460,14 +605,14 @@ fn timed_out_hover_and_definition_cancel_the_matching_requests() {
     let client = LspClient::spawn_for_root(&ws.0, &ws.server("mock", "slow"), WAIT, true).unwrap();
     let uri = ws.uri();
     let short = Duration::from_millis(50);
-    assert_eq!(client.hover_info(&uri, 0, 0, Duration::ZERO), None);
+    assert!(client.hover_info(&uri, 0, 0, Duration::ZERO).is_err());
     assert!(
         client
             .goto_definition(&ws.0, &uri, 0, 9, Duration::ZERO)
-            .is_empty()
+            .is_err()
     );
-    assert_eq!(client.hover_info(&uri, 0, 0, short), None);
-    assert!(client.goto_definition(&ws.0, &uri, 0, 9, short).is_empty());
+    assert!(client.hover_info(&uri, 0, 0, short).is_err());
+    assert!(client.goto_definition(&ws.0, &uri, 0, 9, short).is_err());
     client.shutdown();
     assert_eq!(
         ws.requests(),
@@ -486,14 +631,40 @@ fn semantic_extensions_confine_results_and_preserve_caller_coordinates() {
     let pool = ws.pool("mock", "extended");
     let config = LspConfig::default();
     pool.ensure_ready(ws.root(), SOURCE, &config).unwrap();
-    let defs = pool.goto_type_definition(ws.root(), SOURCE, 1, 5, &config);
+    let defs = pool
+        .goto_type_definition(
+            ws.root(),
+            SOURCE,
+            1,
+            5,
+            &crate::QueryOptions::default().with_config(&config),
+        )
+        .into_option()
+        .unwrap();
     assert_eq!(defs.len(), 1);
     assert_eq!(defs[0].snippet.as_deref(), Some("class Foo"));
     assert_eq!(
-        pool.goto_implementation(ws.root(), SOURCE, 1, 5, &config),
+        pool.goto_implementation(
+            ws.root(),
+            SOURCE,
+            1,
+            5,
+            &crate::QueryOptions::default().with_config(&config)
+        )
+        .into_option()
+        .unwrap(),
         defs
     );
-    let edges = pool.outgoing_call_edges(ws.root(), SOURCE, 1, 5, &config);
+    let edges = pool
+        .outgoing_call_edges(
+            ws.root(),
+            SOURCE,
+            1,
+            5,
+            &crate::QueryOptions::default().with_config(&config),
+        )
+        .into_option()
+        .unwrap();
     assert_eq!(
         edges,
         [LspCallEdge {
@@ -505,7 +676,17 @@ fn semantic_extensions_confine_results_and_preserve_caller_coordinates() {
             callee_symbol: "Foo".into()
         }]
     );
-    let symbols = pool.workspace_symbols(ws.root(), SOURCE, "Fo", 1, &config);
+    let symbols = pool
+        .workspace_symbols(
+            ws.root(),
+            SOURCE,
+            "Fo",
+            &crate::QueryOptions::default()
+                .with_max_results(1)
+                .with_config(&config),
+        )
+        .into_option()
+        .unwrap();
     assert_eq!(symbols.len(), 1);
     let s = &symbols[0];
     assert_eq!(s.path, "caller file.py");
