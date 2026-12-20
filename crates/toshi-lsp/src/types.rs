@@ -54,6 +54,11 @@ impl LspConfig {
             if server.command.trim().is_empty() || server.command.contains('\0') {
                 return Err("server command cannot be blank or contain NUL");
             }
+            if !std::path::Path::new(&server.command).is_absolute()
+                && !crate::detect::bare_command(&server.command)
+            {
+                return Err("server command must be a bare name or absolute path");
+            }
             if server.args.iter().any(|arg| arg.contains('\0')) {
                 return Err("server arguments must be free of NUL");
             }

@@ -79,9 +79,27 @@ pub(crate) fn security_boundary(caller: &Path, workspace: &Path) -> PathBuf {
     }
 }
 
+fn absent(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+}
+
+pub(crate) fn rust_project_safe(root: &Path) -> bool {
+    root.ancestors().all(|dir| {
+        [
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            "rust-analyzer.toml",
+            "rust-project.json",
+        ]
+        .iter()
+        .all(|name| absent(&dir.join(name)))
+    })
+}
+
 /// Cargo searches all the way to the filesystem root. Only exempt the user's
 /// own Cargo directories; never follow an ancestor's .cargo symlink to qualify.
-pub(crate) fn rust_cargo_config_safe(root: &Path, _boundary: &Path) -> bool {
+pub(crate) fn rust_cargo_config_safe(root: &Path, boundary: &Path) -> bool {
     let homes = [
         std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".cargo")),
         std::env::var_os("CARGO_HOME").map(PathBuf::from),
@@ -93,7 +111,7 @@ pub(crate) fn rust_cargo_config_safe(root: &Path, _boundary: &Path) -> bool {
     .collect::<Vec<_>>();
     root.ancestors().all(|dir| {
         let cargo = dir.join(".cargo");
-        if homes.contains(&cargo) {
+        if homes.contains(&cargo) && outside(boundary, &cargo) {
             return true;
         }
         match cargo.symlink_metadata() {
@@ -101,12 +119,9 @@ pub(crate) fn rust_cargo_config_safe(root: &Path, _boundary: &Path) -> bool {
             Ok(meta) if !meta.is_dir() => return false,
             Ok(_) => (),
         }
-        ["config.toml", "config"].iter().all(|name| {
-            cargo
-                .join(name)
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-        })
+        ["config.toml", "config"]
+            .iter()
+            .all(|name| absent(&cargo.join(name)))
     })
 }
 
@@ -160,7 +175,7 @@ fn safe_json_config(
     let Ok(Value::Object(config)) = serde_json::from_str(text) else {
         return false;
     };
-    for key in ["pythonPath", "venvPath"] {
+    for key in ["pythonPath", "venvPath", "venv"] {
         if let Some(value) = config.get(key)
             && !value
                 .as_str()
@@ -189,7 +204,7 @@ fn pyright_value<'a>(root: &Path, boundary: &Path, key: &str, raw: &'a str) -> O
         (value, &raw[values.byte_offset()..])
     };
     let safe = match key {
-        "pythonPath" | "venvPath" => safe_python_path(root, boundary, value.as_str()?),
+        "pythonPath" | "venvPath" | "venv" => safe_python_path(root, boundary, value.as_str()?),
         "extends" => safe_extends(root, boundary, value.as_str()?, &mut HashSet::new()),
         _ => matches!(value, Value::String(_) | Value::Bool(_) | Value::Number(_)),
     };
@@ -240,6 +255,11 @@ fn safe_inline_pyright(root: &Path, boundary: &Path, value: &str) -> bool {
 }
 
 fn safe_pyproject(root: &Path, boundary: &Path, text: &str) -> bool {
+    // This scanner handles single-line settings only. Do not interpret text
+    // inside multiline strings as headers or guess at escaped key names.
+    if text.contains(['\\', '\u{feff}']) || text.contains("\"\"\"") || text.contains("'''") {
+        return false;
+    }
     let mut section = String::new();
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
@@ -264,13 +284,12 @@ fn safe_pyproject(root: &Path, boundary: &Path, text: &str) -> bool {
         let safe = match path.as_str() {
             "tool" if value.starts_with('{') => {
                 !value.contains("pyright")
-                    && !value.contains('\\')
                     && value.matches('{').count() == value.matches('}').count()
             }
             "tool.pyright" | "tool.basedpyright" => safe_inline_pyright(root, boundary, value),
             path if path.starts_with("tool.pyright.") || path.starts_with("tool.basedpyright.") => {
                 match path.rsplit('.').next() {
-                    Some(key @ ("pythonPath" | "venvPath" | "extends")) => {
+                    Some(key @ ("pythonPath" | "venvPath" | "venv" | "extends")) => {
                         pyright_value(root, boundary, key, value).is_some_and(end_of_setting)
                     }
                     _ => true,
@@ -290,13 +309,20 @@ pub(crate) fn pyright_safe(root: &Path) -> bool {
 }
 
 pub(crate) fn pyright_safe_in(root: &Path, boundary: &Path) -> bool {
-    for name in ["pyrightconfig.json", "pyproject.toml"] {
+    if !absent(&root.join(".venv")) || !absent(&root.join("venv")) {
+        return false;
+    }
+    for name in [
+        "pyrightconfig.json",
+        "basedpyrightconfig.json",
+        "pyproject.toml",
+    ] {
         let text = match read_bounded(&root.join(name), CONFIG_LIMIT) {
             Ok(text) => text,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return false,
         };
-        if name == "pyrightconfig.json" {
+        if name.ends_with(".json") {
             if !safe_json_config(root, boundary, &text, &mut HashSet::new()) {
                 return false;
             }
@@ -312,13 +338,20 @@ pub(crate) fn workspace_root(caller: &Path, file: &Path, language: &str) -> Path
         .ancestors()
         .find(|dir| dir.join(".git").exists())
         .unwrap_or(caller);
+    let js = matches!(
+        language,
+        "typescript" | "typescriptreact" | "javascript" | "javascriptreact"
+    );
+    let mut tsconfig = None;
     let markers: &[&str] = match language {
         "rust" => &["Cargo.toml"],
         "go" => &["go.mod"],
-        "typescript" | "typescriptreact" | "javascript" | "javascriptreact" => {
-            &["tsconfig.json", "package.json"]
-        }
-        "python" => &["pyrightconfig.json", "pyproject.toml"],
+        _ if js => &["package.json"],
+        "python" => &[
+            "pyrightconfig.json",
+            "basedpyrightconfig.json",
+            "pyproject.toml",
+        ],
         _ => &[
             "Cargo.toml",
             "tsconfig.json",
@@ -338,6 +371,14 @@ pub(crate) fn workspace_root(caller: &Path, file: &Path, language: &str) -> Path
         if language == "go" && dir.join("go.work").is_file() {
             return dir.into();
         }
+        if js {
+            if dir.join("pnpm-workspace.yaml").is_file() {
+                return dir.into();
+            }
+            if dir.join("tsconfig.json").is_file() {
+                tsconfig.get_or_insert(dir);
+            }
+        }
         if markers
             .iter()
             .any(|file| dir.join(file).symlink_metadata().is_ok())
@@ -346,15 +387,24 @@ pub(crate) fn workspace_root(caller: &Path, file: &Path, language: &str) -> Path
             if language == "rust" {
                 if read_bounded(&dir.join("Cargo.toml"), CONFIG_LIMIT).is_ok_and(|s| {
                     s.lines().any(|line| {
-                        line.split('#').next().unwrap_or_default().trim() == "[workspace]"
+                        let header = line.split('#').next().unwrap_or_default().trim();
+                        header
+                            .strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .is_some_and(|table| {
+                                table
+                                    .split('.')
+                                    .next()
+                                    .is_some_and(|key| key.trim() == "workspace")
+                            })
                     })
                 }) {
                     return dir.into();
                 }
-            } else if language != "go" {
+            } else if language != "go" && !js {
                 break;
             }
         }
     }
-    nearest.unwrap_or(caller).into()
+    tsconfig.or(nearest).unwrap_or(caller).into()
 }

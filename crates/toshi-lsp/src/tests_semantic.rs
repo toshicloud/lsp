@@ -163,6 +163,9 @@ impl Workspace {
     }
 
     fn server(&self, id: &str, mode: &str) -> ServerSpec {
+        if id != "mock" {
+            return crate::tests_security::named_server(self.0.parent().unwrap(), id, MOCK, mode);
+        }
         ServerSpec {
             id: id.into(),
             language_id: String::new(),
@@ -181,6 +184,11 @@ impl Workspace {
     fn pool(&self, id: &str, mode: &str) -> WarmLspPool {
         WarmLspPool::with_config(LspPoolConfig {
             allow_path_discovery: false,
+            trusted_roots: if id == "mock" {
+                vec![self.0.clone()]
+            } else {
+                vec![]
+            },
             overrides: vec![self.server(id, mode)],
             ..Default::default()
         })
@@ -284,7 +292,7 @@ fn references_are_bounded_and_pyright_edges_use_the_synced_utf16_identifier() {
         [edge("caller file.py", 5), edge(SOURCE, 4)]
     );
     // The standalone client has the map in open_docs, rather than leased by sync_disk.
-    let client = LspClient::spawn(&ws.0, &ws.server("mock", ""), WAIT).unwrap();
+    let client = LspClient::spawn_for_root(&ws.0, &ws.server("mock", ""), WAIT, true).unwrap();
     client
         .documents(WAIT)
         .unwrap()
@@ -415,7 +423,7 @@ fn disabled_escaping_and_unsafe_workspaces_never_start_the_reaper() {
 #[test]
 fn timed_out_hover_and_definition_cancel_the_matching_requests() {
     let ws = Workspace::new();
-    let client = LspClient::spawn(&ws.0, &ws.server("mock", "slow"), WAIT).unwrap();
+    let client = LspClient::spawn_for_root(&ws.0, &ws.server("mock", "slow"), WAIT, true).unwrap();
     let uri = ws.uri();
     let short = Duration::from_millis(50);
     assert_eq!(client.hover_info(&uri, 0, 0, Duration::ZERO), None);

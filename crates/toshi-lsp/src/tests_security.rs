@@ -204,6 +204,272 @@ fn rust_analyzer_initialization_options_disable_build_scripts_and_proc_macros_by
     );
 }
 
+/// Run the stdio peer as a named executable outside the untrusted project.
+/// Using a Python launcher here would test launcher refusal instead.
+pub(super) fn named_server(dir: &Path, id: &str, script: &str, mode: &str) -> ServerSpec {
+    let path = dir.join(id);
+    fs::write(&path, format!("#!/usr/bin/env -S python3 -u\n{script}")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    ServerSpec {
+        id: id.into(),
+        command: path.to_str().unwrap().into(),
+        args: vec![mode.into()],
+        language_id: String::new(),
+        extensions: vec!["ts".into(), "py".into()],
+        debounce_ms: 0,
+        initialization_options: None,
+    }
+}
+
+fn server(command: &str) -> ServerSpec {
+    parse_server_overrides(&json!({"rs":{"command":command}}).to_string()).remove(0)
+}
+
+#[test]
+fn untrusted_python_refuses_ambiguous_toml_and_local_environments() {
+    let dir = temp_dir("python");
+    let _guard = DirGuard(dir.clone());
+    let project = dir.join("pyproject.toml");
+    for text in [
+        "[tool.pyright]\nnote = \"\"\"\n[other]\n\"\"\"\npythonPath = 'local'",
+        "[tool.basedpyright]\nnote = '''\n[other]\n'''\nvenvPath = '.'",
+        r#"[tool.pyright]
+"python\u0050ath" = "local""#,
+        r#"[tool."pyr\u0069ght"]
+pythonPath = "local""#,
+        "\u{feff}[tool.pyright]\npythonPath = 'local'",
+        "[tool.pyright]\nvenv = 'local'",
+        "tool.basedpyright = { venv = 'local' }",
+    ] {
+        fs::write(&project, text).unwrap();
+        assert!(!crate::trust::pyright_safe(&dir), "{text}");
+    }
+    fs::remove_file(project).unwrap();
+    for file in ["pyrightconfig.json", "basedpyrightconfig.json"] {
+        fs::write(dir.join(file), r#"{"venv":"local"}"#).unwrap();
+        assert!(!crate::trust::pyright_safe(&dir), "{file}");
+        fs::remove_file(dir.join(file)).unwrap();
+    }
+    for name in [".venv", "venv"] {
+        fs::create_dir(dir.join(name)).unwrap();
+        assert!(!crate::trust::pyright_safe(&dir), "{name}");
+        fs::remove_dir(dir.join(name)).unwrap();
+    }
+    assert!(crate::trust::pyright_safe(&dir));
+}
+
+#[test]
+fn pinned_rustc_does_not_make_workspace_configuration_safe() {
+    let dir = temp_dir("rust");
+    let _guard = DirGuard(dir.clone());
+    let member = dir.join("member");
+    fs::create_dir(&member).unwrap();
+    fs::create_dir(dir.join(".cargo")).unwrap();
+    let mut spec = server("rust-analyzer");
+    spec.initialization_options = Some(json!({
+        "cargo":{"extraEnv":{"EXAMPLE":"1"}, "extraArgs":["--release"]},
+        "workspace":{"discoverConfig":{"command":["local"]}}
+    }));
+    let check = |trusted| {
+        crate::hardening::checked_options_with_rustc(&member, &dir, &spec, trusted, || true)
+    };
+    let opts = check(false).unwrap().unwrap();
+    assert_eq!(opts["workspace"].get("discoverConfig"), Some(&Value::Null));
+    assert_eq!(opts["cargo"]["extraEnv"], json!({}));
+    assert_eq!(opts["cargo"]["extraArgs"], json!([]));
+    for name in [
+        ".cargo/config",
+        ".cargo/config.toml",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+        "rust-analyzer.toml",
+        "rust-project.json",
+    ] {
+        fs::write(dir.join(name), "").unwrap();
+        assert!(check(false).is_err(), "{name}");
+        assert!(check(true).is_ok(), "{name}");
+        fs::remove_file(dir.join(name)).unwrap();
+    }
+}
+
+#[test]
+fn untrusted_servers_require_a_known_executable_not_just_an_id() {
+    let dir = temp_dir("commands");
+    let _guard = DirGuard(dir.clone());
+    fs::write(dir.join("lib.rs"), "").unwrap();
+    for name in [
+        "npx",
+        "uv",
+        "node",
+        "python",
+        "python3",
+        "mise",
+        "vtsls",
+        "clangd",
+        "eslint",
+        "jdtls",
+        "custom-server",
+    ] {
+        let mut spec = server(name);
+        spec.language_id = "rust".into();
+        for id in [name, "rust-analyzer", "config:rust"] {
+            spec.id = id.into();
+            assert!(
+                crate::hardening::checked_options(&dir, &dir, &spec, false).is_err(),
+                "{name} {id}"
+            );
+            assert!(crate::hardening::checked_options(&dir, &dir, &spec, true).is_ok());
+        }
+    }
+    let pool = WarmLspPool::with_config(LspPoolConfig::default());
+    let config = serde_json::from_value(json!({"servers":{"rust":{"command":"python3"}}})).unwrap();
+    assert!(matches!(
+        pool.warm_diagnostics_with_config(
+            dir.to_str().unwrap(),
+            "lib.rs",
+            Duration::ZERO,
+            true,
+            &config
+        ),
+        State::Unavailable { .. }
+    ));
+    assert!(!pool.reaper_started());
+    let mut spec = server("rust-analyzer");
+    spec.id = "config:rust".into();
+    assert!(crate::hardening::checked_options(&dir, &dir, &spec, false).is_err());
+}
+
+#[test]
+fn rooted_catalog_excludes_local_commands_and_relative_paths() {
+    let dir = temp_dir("catalog");
+    let _guard = DirGuard(dir.clone());
+    let command = dir.join("rust-analyzer");
+    fs::write(&command, "").unwrap();
+    let catalog = crate::ServerCatalog {
+        overrides: vec![server(command.to_str().unwrap())],
+        allow_path_discovery: false,
+    };
+    assert!(
+        catalog
+            .resolve_for_root(Some(&dir), Path::new("lib.rs"))
+            .is_none()
+    );
+    assert!(catalog.detect(&dir).is_empty());
+    for name in ["./tool", "../tool", "bin/tool"] {
+        let config: LspConfig =
+            serde_json::from_value(json!({"servers":{"rust":{"command":name}}})).unwrap();
+        assert!(config.validate().is_err(), "{name}");
+    }
+}
+
+#[test]
+fn child_environment_limits_temp_directories_toolchains_and_python_imports() {
+    let dir = temp_dir("child");
+    let _guard = DirGuard(dir.clone());
+    for path in [
+        dir.clone(),
+        dir.join("tmp"),
+        PathBuf::from("tmp"),
+        dir.join("../tmp"),
+    ] {
+        assert!(
+            scrubbed_env(
+                &dir,
+                [
+                    ("TMPDIR".into(), path.into_os_string()),
+                    (
+                        "XDG_RUNTIME_DIR".into(),
+                        dir.parent().unwrap().as_os_str().into()
+                    ),
+                ]
+            )
+            .is_empty()
+        );
+    }
+    let env = |name| {
+        crate::hardening::scrubbed_env_for_spec(&dir, &server(name), false, [])
+            .into_iter()
+            .collect::<HashMap<_, _>>()
+    };
+    let rust = env("rust-analyzer");
+    assert_eq!(
+        rust[&OsString::from("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")],
+        ""
+    );
+    assert_eq!(rust[&OsString::from("CARGO_NET_OFFLINE")], "true");
+    assert_eq!(rust[&OsString::from("RUSTUP_AUTO_INSTALL")], "0");
+    for name in [
+        "python",
+        "python3",
+        "pyright-langserver",
+        "basedpyright-langserver",
+    ] {
+        let vars = env(name);
+        assert_eq!(vars[&OsString::from("PYTHONSAFEPATH")], "1");
+        assert_eq!(vars[&OsString::from("PYTHONNOUSERSITE")], "1");
+    }
+}
+
+#[test]
+fn gopls_requires_stdio_and_typescript_disables_automatic_downloads() {
+    let dir = temp_dir("stdio");
+    let _guard = DirGuard(dir.clone());
+    let mut spec = server("gopls");
+    for arg in [
+        "-listen",
+        "-listen=:0",
+        "--listen",
+        "--listen=:0",
+        "-port",
+        "-port=0",
+        "--port",
+        "--port=0",
+    ] {
+        spec.args = vec![arg.into()];
+        assert!(
+            crate::hardening::checked_options(&dir, &dir, &spec, false).is_err(),
+            "{arg}"
+        );
+    }
+    let mut ts = server("typescript-language-server");
+    ts.initialization_options = Some(json!({"disableAutomaticTypingAcquisition":false}));
+    let opts = crate::hardening::options_with_discovery(&dir, &ts, false, || {
+        Some(dir.parent().unwrap().join("tsserver.js"))
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(opts["disableAutomaticTypingAcquisition"], true);
+}
+
+#[test]
+fn workspace_markers_take_priority_over_leaf_packages() {
+    let dir = temp_dir("roots");
+    let _guard = DirGuard(dir.clone());
+    let leaf = dir.join("leaf");
+    fs::create_dir(&leaf).unwrap();
+    fs::write(leaf.join("Cargo.toml"), "[package]").unwrap();
+    fs::write(leaf.join("package.json"), "{}").unwrap();
+    let root = |lang| crate::trust::workspace_root(&dir, &leaf.join("source"), lang);
+    for header in [
+        "[workspace.members]",
+        "[workspace.dependencies] # shared",
+        "[workspace.lints.rust]",
+    ] {
+        fs::write(dir.join("Cargo.toml"), header).unwrap();
+        assert_eq!(root("rust"), dir);
+    }
+    assert_eq!(root("typescript"), leaf);
+    fs::write(dir.join("tsconfig.json"), "{}").unwrap();
+    assert_eq!(root("typescript"), dir);
+    fs::remove_file(dir.join("tsconfig.json")).unwrap();
+    fs::write(dir.join("pnpm-workspace.yaml"), "").unwrap();
+    assert_eq!(root("javascript"), dir);
+}
+
 const SEC_MOCK: &str = r#"
 import json, os, subprocess, sys
 from pathlib import Path
@@ -304,7 +570,9 @@ fn shutdown_kills_helpers_even_when_exit_has_already_stopped_the_leader() {
     let spec = parse_server_overrides(&json!({
         "rs": {"id":"rust-analyzer","command":"python3","args":["-u",server,"--spawn-grandchild"]}
     }).to_string()).remove(0);
-    let client = crate::client::LspClient::spawn(&dir, &spec, Duration::from_secs(3)).unwrap();
+    let client =
+        crate::client::LspClient::spawn_for_root(&dir, &spec, Duration::from_secs(3), true)
+            .unwrap();
     let leader = client.child_pid().unwrap();
     let helper = fs::read_to_string(dir.join("grandchild.pid"))
         .unwrap()
@@ -332,22 +600,15 @@ fn shutdown_kills_helpers_even_when_exit_has_already_stopped_the_leader() {
 fn live_rust_lsp_receives_safe_init_options_scrubbed_env_and_kills_grandchild_group() {
     let dir = temp_dir("live");
     let _guard = DirGuard(dir.clone());
-    let server = dir.join("sec_server.py");
     let ws = dir.join("ws");
     fs::create_dir(&ws).unwrap();
-    fs::write(&server, SEC_MOCK).unwrap();
     fs::write(ws.join("lib.rs"), "fn main() {}\n").unwrap();
 
-    let raw = json!({
-        "rs": {
-            "id": "rust-analyzer",
-            "command": "python3",
-            "args": ["-u", server, "--spawn-grandchild"],
-            "debounce_ms": 20
-        }
-    });
+    let mut spec = named_server(&dir, "rust-analyzer", SEC_MOCK, "--spawn-grandchild");
+    spec.extensions = vec!["rs".into()];
+    spec.debounce_ms = 20;
     let pool = Arc::new(WarmLspPool::with_config(LspPoolConfig {
-        overrides: parse_server_overrides(&raw.to_string()),
+        overrides: vec![spec],
         allow_path_discovery: false,
         ..Default::default()
     }));
@@ -424,23 +685,16 @@ fn live_rust_lsp_receives_safe_init_options_scrubbed_env_and_kills_grandchild_gr
 fn disabled_queries_skip_warm_server_and_diagnostics_sanitize_untrusted_text() {
     let dir = temp_dir("sbx-cs");
     let _guard = DirGuard(dir.clone());
-    let server = dir.join("sec_server.py");
     let ws = dir.join("ws");
     fs::create_dir(&ws).unwrap();
-    fs::write(&server, SEC_MOCK).unwrap();
     const CALLEE: &str = "lib.rs";
     fs::write(ws.join(CALLEE), "pub fn greet() {}\npub fn needle() {}\n").unwrap();
 
-    let raw = json!({
-        "rs": {
-            "id": "rust-analyzer",
-            "command": "python3",
-            "args": ["-u", server],
-            "debounce_ms": 20
-        }
-    });
+    let mut spec = named_server(&dir, "rust-analyzer", SEC_MOCK, "");
+    spec.extensions = vec!["rs".into()];
+    spec.debounce_ms = 20;
     let pool = Arc::new(WarmLspPool::with_config(LspPoolConfig {
-        overrides: parse_server_overrides(&raw.to_string()),
+        overrides: vec![spec],
         allow_path_discovery: false,
         ..Default::default()
     }));

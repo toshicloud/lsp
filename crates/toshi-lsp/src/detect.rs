@@ -17,6 +17,56 @@ pub struct ServerSpec {
     pub initialization_options: Option<Value>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrustPolicy {
+    // No current builtin is purely static.
+    #[allow(dead_code)]
+    SafeStatic,
+    Hardened,
+    RequiresTrust,
+}
+
+impl ServerSpec {
+    pub(crate) fn trust_policy(&self) -> TrustPolicy {
+        // A caller-supplied id or document language cannot vouch for a launcher.
+        let Some(name) = Path::new(&self.command).file_name().and_then(OsStr::to_str) else {
+            return TrustPolicy::RequiresTrust;
+        };
+        if self.id != name && self.id != self.command {
+            return TrustPolicy::RequiresTrust;
+        }
+        match name {
+            "rust-analyzer"
+            | "pyright-langserver"
+            | "basedpyright-langserver"
+            | "typescript-language-server"
+            | "gopls" => TrustPolicy::Hardened,
+            _ => TrustPolicy::RequiresTrust,
+        }
+    }
+
+    fn for_root(mut self, root: Option<&Path>) -> Option<Self> {
+        if let Some(root) = root {
+            let path = Path::new(&self.command);
+            if path.is_absolute() {
+                if !crate::trust::outside(root, path) {
+                    return None;
+                }
+            } else {
+                if !bare_command(&self.command) {
+                    return None;
+                }
+                self.command = find_on_path_outside(root, &self.command)?.to_str()?.into();
+            }
+        }
+        Some(self)
+    }
+}
+
+pub(crate) fn bare_command(command: &str) -> bool {
+    !matches!(command, "" | "." | "..") && !command.contains(['/', '\\'])
+}
+
 pub(crate) fn language(ext: &str) -> &str {
     match ext {
         "rs" => "rust",
@@ -211,7 +261,7 @@ impl ServerCatalog {
                 .find(|spec| spec.extensions.contains(&ext))
             {
                 spec.language_id = language(&ext).into();
-                return Some(spec);
+                return spec.for_root(root);
             }
         }
         self.resolve_for_root(root, path)
@@ -221,7 +271,8 @@ impl ServerCatalog {
         self.resolve_for_root(None, path)
     }
 
-    fn resolve_for_root(&self, root: Option<&Path>, path: &Path) -> Option<ServerSpec> {
+    /// Resolve a server with optional workspace exclusion, including overrides.
+    pub fn resolve_for_root(&self, root: Option<&Path>, path: &Path) -> Option<ServerSpec> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         self.resolve_extension(root, &ext)
     }
@@ -236,7 +287,7 @@ impl ServerCatalog {
             if spec.language_id.is_empty() {
                 spec.language_id = language(ext).into();
             }
-            return Some(spec);
+            return spec.for_root(root);
         }
         if !self.allow_path_discovery {
             return None;
