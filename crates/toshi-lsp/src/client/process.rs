@@ -1,9 +1,9 @@
 //! Isolated server process and its three stdio workers.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -91,7 +91,7 @@ impl LspClient {
         timeout: Duration,
         trusted: bool,
     ) -> io::Result<Self> {
-        Self::spawn_with_security_root(root, root, spec, timeout, trusted)
+        Self::spawn_with_security_root(root, root, spec, timeout, trusted, None)
     }
 
     pub(crate) fn spawn_with_security_root(
@@ -100,6 +100,7 @@ impl LspClient {
         spec: &ServerSpec,
         timeout: Duration,
         trusted: bool,
+        cancel: Option<&AtomicBool>,
     ) -> io::Result<Self> {
         let start = Instant::now();
         let env = scrubbed_env_for_spec(security_root, spec, trusted, std::env::vars_os());
@@ -123,11 +124,17 @@ impl LspClient {
         // Writes never run on the caller or stdout reader: a stalled pipe cannot defeat a deadline.
         let (out, rx) = mpsc::sync_channel(128);
         let (closed_tx, closed_rx) = mpsc::channel();
-        let rpc = Arc::new(Rpc::new(
-            out,
-            !trusted && is_pyright(spec),
-            configuration_section(spec).zip(init_options.clone()),
-        ));
+        let mut sections = BTreeMap::new();
+        if let Some(options) = &init_options {
+            let section = configuration_section(spec).unwrap_or(&spec.id);
+            sections.insert(section.to_owned(), options.clone());
+        }
+        if !trusted && is_pyright(spec) {
+            sections.insert("python".into(), json!({"pythonPath":""}));
+            sections.insert("pyright".into(), json!({}));
+            sections.insert("basedpyright".into(), json!({}));
+        }
+        let rpc = Arc::new(Rpc::new(out, sections));
         let mut client = Self {
             root: root.into(),
             child: Mutex::new(Some(ManagedChild {
@@ -140,6 +147,8 @@ impl LspClient {
             stdin_closed: Mutex::new(closed_rx),
             rpc,
             pull: false,
+            diagnostic_identifier: None,
+            encoding: Default::default(),
             hierarchy: false,
             definition: false,
             type_definition: false,
@@ -149,7 +158,7 @@ impl LspClient {
             hover: false,
             document_symbol: false,
             settle: Duration::from_millis(spec.debounce_ms),
-            open_docs: Mutex::new(Some(HashMap::new())),
+            open_docs: Mutex::default(),
             pull_cache: Mutex::default(),
             max_open_docs: DEFAULT_MAX_OPEN_DOCS,
             doc_seq: AtomicU64::default(),
@@ -183,15 +192,17 @@ impl LspClient {
             let rpc = client.rpc.clone();
             threads.push(spawn_io_thread(active, "toshi-lsp-read", move || {
                 while let Ok(Some(msg)) = read_frame(&mut stdout) {
-                    if let Some(reply) = rpc.route(msg)
-                        && rpc.send(reply).is_none()
-                    {
+                    if rpc.route(msg).is_none() {
                         break;
                     }
                 }
                 rpc.close();
             })?);
-            client.initialize(init_options, timeout.saturating_sub(start.elapsed()))
+            client.initialize(
+                init_options,
+                timeout.saturating_sub(start.elapsed()),
+                cancel,
+            )
         };
         if let Err(error) = start_server() {
             // Let the stderr worker drain the pipe before taking the snapshot.
@@ -212,12 +223,26 @@ impl LspClient {
         Ok(client)
     }
 
-    fn initialize(&mut self, init_options: Option<Value>, timeout: Duration) -> io::Result<()> {
+    fn initialize(
+        &mut self,
+        init_options: Option<Value>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<()> {
+        let root_uri = path_to_file_uri(&self.root);
+        let name = self
+            .root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("workspace");
         let mut params = json!({
-            "processId":std::process::id(), "rootUri":path_to_file_uri(&self.root),
+            "processId":std::process::id(), "rootUri":root_uri,
+            "workspaceFolders":[{"uri":root_uri,"name":name}],
             "capabilities":{
                 "window":{"workDoneProgress":true},
-                "workspace":{"configuration":true, "symbol":{}},
+                "workspace":{"configuration":true,"symbol":{},"workspaceFolders":true,"diagnostics":{"refreshSupport":true}},
+                "general":{"positionEncodings":["utf-16","utf-8","utf-32"]},
+                "experimental":{"serverStatusNotification":true},
                 "textDocument":{"diagnostic":{}, "publishDiagnostics":{"versionSupport":true,"tagSupport":{"valueSet":[1,2]}},
                     "typeDefinition":{"linkSupport":true}, "implementation":{"linkSupport":true},
                     "definition":{"linkSupport":true}, "references":{},
@@ -230,13 +255,20 @@ impl LspClient {
             params["initializationOptions"] = opts;
         }
         let result = self
-            .request("initialize", params, timeout)
+            .request_cancellable("initialize", params, timeout, cancel)
+            .and_then(Result::ok)
             .ok_or_else(|| io::Error::other("LSP initialize failed"))?;
         let caps = result["capabilities"]
             .as_object()
             .ok_or_else(|| io::Error::other("missing LSP capabilities"))?;
         let advertised = |name| caps.get(name).is_some_and(|v| v.is_object() || v == true);
         self.pull = advertised("diagnosticProvider");
+        self.diagnostic_identifier = caps
+            .get("diagnosticProvider")
+            .and_then(|provider| provider["identifier"].as_str())
+            .map(str::to_owned);
+        self.encoding =
+            super::PositionEncoding::parse(caps.get("positionEncoding").and_then(Value::as_str));
         self.hierarchy = advertised("callHierarchyProvider");
         self.definition = advertised("definitionProvider");
         self.type_definition = advertised("typeDefinitionProvider");
@@ -266,7 +298,7 @@ impl LspClient {
     pub(crate) fn reaped(&self) -> bool {
         self.child
             .lock()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_some_and(|m| m.reaped)
     }

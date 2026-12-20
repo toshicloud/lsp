@@ -18,6 +18,8 @@ mod tests;
 #[cfg(test)]
 mod tests_catalog;
 #[cfg(test)]
+mod tests_concurrency;
+#[cfg(test)]
 mod tests_reliability;
 #[cfg(test)]
 mod tests_sanitize;

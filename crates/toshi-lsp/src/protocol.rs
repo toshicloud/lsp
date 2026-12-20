@@ -298,6 +298,13 @@ impl PushDiagnostics {
         inbox.publish_seq
     }
 
+    pub(crate) fn sequence(&self) -> u64 {
+        self.inbox
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .publish_seq
+    }
+
     pub(crate) fn unwatch(&self, key: &DocKey) {
         self.inbox
             .lock()
@@ -357,7 +364,7 @@ impl PushDiagnostics {
         let key = DocKey::from_uri(uri);
         let mut inbox = self.inbox.lock().ok()?;
         while !inbox.closed {
-            let mut wait = timeout.checked_sub(start.elapsed())?;
+            let mut wait = timeout.saturating_sub(start.elapsed());
             if let Some(p) = inbox.notified.get(&key)?.as_ref()
                 && p.seq > before
                 && p.published_version.is_none_or(|v| v == version)
@@ -367,6 +374,9 @@ impl PushDiagnostics {
                     return Some(p.items.clone());
                 }
                 wait = wait.min(quiet);
+            }
+            if wait.is_zero() {
+                return None;
             }
             inbox = self.changed.wait_timeout(inbox, wait).ok()?.0;
         }
