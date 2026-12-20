@@ -15,9 +15,10 @@ include = ["src/**", "Cargo.toml", "README.md", "LICENSE-*"]
 [[bin]]
 name = "toshi-lsp"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
-toshi-lsp = { path = "../toshi-lsp", version = "0.1.0" }
+toshi-lsp = { path = "../toshi-lsp", version = "0.2.0" }
 serde_json = { workspace = true }
 
 [lints]

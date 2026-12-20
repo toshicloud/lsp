@@ -5,11 +5,10 @@ use std::time::{Duration, Instant};
 
 use super::queries::sync_disk;
 use super::{Entry, PoolKey, WarmLspPool, unavailable};
-use crate::client::CALL_HIERARCHY_TIMEOUT;
 use crate::protocol::path_to_file_uri;
 use crate::{
-    DISABLED_REASON, LspBridge, LspCallEdge, LspConfig, LspDiagnosticsState as State,
-    LspDocumentSymbol, LspLocation, LspWorkspaceSymbol,
+    LspBridge, LspCallEdge, LspConfig, LspDiagnosticsState as State, LspDocumentSymbol, LspError,
+    LspLocation, LspQueryState, LspWorkspaceSymbol, QueryOptions,
 };
 
 impl LspBridge for WarmLspPool {
@@ -23,9 +22,9 @@ impl LspBridge for WarmLspPool {
         rel_path: &str,
         line: usize,
         character: usize,
-        config: &LspConfig,
-    ) -> Vec<LspLocation> {
-        self.semantic(root, rel_path, config, |client, root, uri, remaining| {
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Vec<LspLocation>> {
+        self.semantic_list(root, rel_path, opts, |client, root, uri, remaining| {
             client.goto_definition(root, uri, line, character, remaining)
         })
     }
@@ -36,9 +35,9 @@ impl LspBridge for WarmLspPool {
         rel_path: &str,
         line: usize,
         character: usize,
-        config: &LspConfig,
-    ) -> Vec<LspLocation> {
-        self.semantic(root, rel_path, config, |client, root, uri, remaining| {
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Vec<LspLocation>> {
+        self.semantic_list(root, rel_path, opts, |client, root, uri, remaining| {
             client.goto_type_definition(root, uri, line, character, remaining)
         })
     }
@@ -49,39 +48,10 @@ impl LspBridge for WarmLspPool {
         rel_path: &str,
         line: usize,
         character: usize,
-        config: &LspConfig,
-    ) -> Vec<LspLocation> {
-        self.semantic(root, rel_path, config, |client, root, uri, remaining| {
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Vec<LspLocation>> {
+        self.semantic_list(root, rel_path, opts, |client, root, uri, remaining| {
             client.goto_implementation(root, uri, line, character, remaining)
-        })
-    }
-
-    fn outgoing_call_edges(
-        &self,
-        root: &str,
-        rel_path: &str,
-        line: usize,
-        character: usize,
-        config: &LspConfig,
-    ) -> Vec<LspCallEdge> {
-        self.semantic(root, rel_path, config, |client, root, uri, remaining| {
-            client.outgoing_call_edges(root, uri, line, character, remaining)
-        })
-    }
-
-    fn workspace_symbols(
-        &self,
-        root: &str,
-        rel_path: &str,
-        query: &str,
-        max_results: usize,
-        config: &LspConfig,
-    ) -> Vec<LspWorkspaceSymbol> {
-        if max_results == 0 {
-            return Vec::new();
-        }
-        self.semantic(root, rel_path, config, |client, root, _, remaining| {
-            client.workspace_symbols(root, query, max_results, remaining)
         })
     }
 
@@ -91,21 +61,16 @@ impl LspBridge for WarmLspPool {
         rel_path: &str,
         line: usize,
         character: usize,
-        include_declaration: bool,
-        max_results: usize,
-        config: &LspConfig,
-    ) -> Vec<LspLocation> {
-        if max_results == 0 {
-            return Vec::new();
-        }
-        self.semantic(root, rel_path, config, |client, root, uri, remaining| {
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Vec<LspLocation>> {
+        self.semantic_list(root, rel_path, opts, |client, root, uri, remaining| {
             client.find_references(
                 root,
                 uri,
                 line,
                 character,
-                include_declaration,
-                max_results,
+                opts.include_declaration,
+                opts.max_results,
                 remaining,
             )
         })
@@ -117,9 +82,9 @@ impl LspBridge for WarmLspPool {
         rel_path: &str,
         line: usize,
         character: usize,
-        config: &LspConfig,
-    ) -> Option<String> {
-        self.semantic(root, rel_path, config, |client, _, uri, remaining| {
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Option<String>> {
+        self.semantic(root, rel_path, opts, |client, _, uri, remaining| {
             client.hover_info(uri, line, character, remaining)
         })
     }
@@ -128,28 +93,58 @@ impl LspBridge for WarmLspPool {
         &self,
         root: &str,
         rel_path: &str,
-        max_results: usize,
-        config: &LspConfig,
-    ) -> Vec<LspDocumentSymbol> {
-        if max_results == 0 {
-            return Vec::new();
-        }
-        self.semantic(root, rel_path, config, |client, root, uri, remaining| {
-            client.document_symbols(root, uri, max_results, remaining)
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Vec<LspDocumentSymbol>> {
+        self.semantic_list(root, rel_path, opts, |client, root, uri, remaining| {
+            client.document_symbols(root, uri, opts.max_results, remaining)
         })
     }
 
-    fn sync_warm_documents(&self, root: &str, files: &[(&str, &str)], timeout: Duration) -> usize {
-        self.sync_warm_documents_with_config(root, files, timeout, &LspConfig::default())
+    fn workspace_symbols(
+        &self,
+        root: &str,
+        rel_path: &str,
+        query: &str,
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Vec<LspWorkspaceSymbol>> {
+        self.semantic_list(root, rel_path, opts, |client, root, _, remaining| {
+            client.workspace_symbols(root, query, opts.max_results, remaining)
+        })
     }
 
-    fn sync_warm_documents_with_config(
+    fn incoming_call_edges(
+        &self,
+        root: &str,
+        rel_path: &str,
+        line: usize,
+        character: usize,
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Vec<LspCallEdge>> {
+        self.semantic_list(root, rel_path, opts, |client, root, uri, remaining| {
+            client.incoming_call_edges(root, uri, line, character, remaining)
+        })
+    }
+
+    fn outgoing_call_edges(
+        &self,
+        root: &str,
+        rel_path: &str,
+        line: usize,
+        character: usize,
+        opts: &QueryOptions<'_>,
+    ) -> LspQueryState<Vec<LspCallEdge>> {
+        self.semantic_list(root, rel_path, opts, |client, root, uri, remaining| {
+            client.outgoing_call_edges(root, uri, line, character, remaining)
+        })
+    }
+    fn sync_warm_documents(
         &self,
         root: &str,
         files: &[(&str, &str)],
-        timeout: Duration,
-        config: &LspConfig,
+        opts: &QueryOptions<'_>,
     ) -> usize {
+        let config = opts.config();
+        let timeout = opts.timeout.unwrap_or(crate::semantic::SEMANTIC_TIMEOUT);
         if !self.is_enabled(config) {
             return 0;
         }
@@ -185,41 +180,22 @@ impl LspBridge for WarmLspPool {
         synced
     }
 
-    fn warm_diagnostics(
-        &self,
-        root: &str,
-        file_path: &str,
-        timeout: Duration,
-        trigger_warm_on_cold: bool,
-    ) -> State {
-        self.warm_diagnostics_with_config(
-            root,
-            file_path,
-            timeout,
-            trigger_warm_on_cold,
-            &LspConfig::default(),
-        )
-    }
-
-    fn warm_diagnostics_with_config(
-        &self,
-        root: &str,
-        file_path: &str,
-        timeout: Duration,
-        trigger_warm_on_cold: bool,
-        config: &LspConfig,
-    ) -> State {
-        if !self.is_enabled(config) {
-            return unavailable(DISABLED_REASON);
-        }
+    fn warm_diagnostics(&self, root: &str, file_path: &str, opts: &QueryOptions<'_>) -> State {
         let start = Instant::now();
-        let target = match self.target(root, file_path, config) {
+        let timeout = opts.timeout.unwrap_or(Duration::from_secs(5));
+        let target = match self.target(root, file_path, opts.config()) {
             Ok(t) => t,
-            Err(state) => return state,
+            Err(e) => return unavailable(&e.to_string()),
         };
-        let entry = match self.acquire(&target, trigger_warm_on_cold) {
+        let entry = match self.acquire_query(&target, opts, timeout.saturating_sub(start.elapsed()))
+        {
             Ok(entry) => entry,
-            Err(state) => return state,
+            Err(LspError::Warming) => {
+                return State::Warming {
+                    server: target.spec.id,
+                };
+            }
+            Err(e) => return unavailable(&e.to_string()),
         };
         let Some((_pin, uri, version, seq)) = sync_disk(&entry, &target, start, timeout) else {
             return unavailable("document sync failed");
@@ -252,66 +228,16 @@ impl LspBridge for WarmLspPool {
         }
     }
 
-    fn incoming_call_edges(
-        &self,
-        root: &str,
-        rel_path: &str,
-        line: usize,
-        character: usize,
-    ) -> Vec<LspCallEdge> {
-        self.incoming_call_edges_with_timeout(
-            root,
-            rel_path,
-            line,
-            character,
-            CALL_HIERARCHY_TIMEOUT,
-        )
-    }
-
-    fn incoming_call_edges_with_timeout(
-        &self,
-        root: &str,
-        rel_path: &str,
-        line: usize,
-        character: usize,
-        timeout: Duration,
-    ) -> Vec<LspCallEdge> {
-        self.incoming_call_edges_with_config(
-            root,
-            rel_path,
-            line,
-            character,
-            timeout,
-            &LspConfig::default(),
-        )
-    }
-
-    fn incoming_call_edges_with_config(
-        &self,
-        root: &str,
-        rel_path: &str,
-        line: usize,
-        character: usize,
-        timeout: Duration,
-        config: &LspConfig,
-    ) -> Vec<LspCallEdge> {
-        if !self.is_enabled(config) || timeout.is_zero() {
-            return Vec::new();
+    fn notify_files_changed(&self, root: &str, paths: &[&str], opts: &QueryOptions<'_>) -> usize {
+        if !self.is_enabled(opts.config()) {
+            return 0;
         }
-        let timeout = timeout.min(CALL_HIERARCHY_TIMEOUT);
-        let start = Instant::now();
-        let Ok(target) = self.target(root, rel_path, config) else {
-            return Vec::new();
-        };
-        let Ok(entry) = self.acquire(&target, false) else {
-            return Vec::new();
-        };
-        let Some((_pin, uri, _, _)) = sync_disk(&entry, &target, start, timeout) else {
-            return Vec::new();
-        };
-        let remaining = timeout.saturating_sub(start.elapsed());
-        entry
-            .client
-            .incoming_call_edges(&target.caller_root, &uri, line, character, remaining)
+        self.notify_warm_files(root, paths)
+    }
+    fn close_documents(&self, root: &str, paths: &[&str], _opts: &QueryOptions<'_>) -> usize {
+        self.close_warm_documents(root, paths)
+    }
+    fn restart(&self, root: &str, language: &str, _opts: &QueryOptions<'_>) {
+        self.retire_language(root, language)
     }
 }

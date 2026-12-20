@@ -10,10 +10,14 @@ use crate::source::split_lines_lsp;
 use crate::trust::read_bounded;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Units used for character offsets on the wire.
 pub enum PositionEncoding {
+    /// UTF-8 bytes.
     Utf8,
     #[default]
+    /// UTF-16 code units.
     Utf16,
+    /// Unicode scalar values.
     Utf32,
 }
 
@@ -53,6 +57,7 @@ impl PositionEncoding {
 }
 
 impl LspClient {
+    /// Return the encoding negotiated during initialization.
     pub fn position_encoding(&self) -> PositionEncoding {
         self.encoding
     }

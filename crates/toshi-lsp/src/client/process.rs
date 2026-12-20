@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, BufReader, Read};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
@@ -81,6 +81,7 @@ fn spawn_io_thread(
 }
 
 impl LspClient {
+    /// Start a standalone provider under untrusted workspace policy.
     pub fn spawn(root: &Path, spec: &ServerSpec, timeout: Duration) -> io::Result<Self> {
         Self::spawn_for_root(root, spec, timeout, false)
     }
@@ -91,7 +92,7 @@ impl LspClient {
         timeout: Duration,
         trusted: bool,
     ) -> io::Result<Self> {
-        Self::spawn_with_security_root(root, root, spec, timeout, trusted, None)
+        Self::spawn_with_security_root(root, root, spec, timeout, trusted, None, None)
     }
 
     pub(crate) fn spawn_with_security_root(
@@ -101,6 +102,7 @@ impl LspClient {
         timeout: Duration,
         trusted: bool,
         cancel: Option<&AtomicBool>,
+        hook: Option<&dyn crate::SpawnHook>,
     ) -> io::Result<Self> {
         let start = Instant::now();
         let env = scrubbed_env_for_spec(security_root, spec, trusted, std::env::vars_os());
@@ -109,12 +111,30 @@ impl LspClient {
             env.iter().any(|(key, _)| key == "RUSTC")
         })
         .map_err(io::Error::other)?;
-        let mut cmd = Command::new(&spec.command);
-        cmd.args(&spec.args)
-            .current_dir(root)
-            .env_clear()
-            .envs(env)
-            .stdin(Stdio::piped())
+        let mut command = crate::CommandSpec {
+            program: spec.command.clone().into(),
+            args: spec.args.iter().map(Into::into).collect(),
+            current_dir: root.to_owned(),
+            env,
+        };
+        if let Some(hook) = hook {
+            let ctx = crate::SpawnContext {
+                root,
+                security_root,
+                server_id: &spec.id,
+                language_id: &spec.language_id,
+                trusted,
+            };
+            // A panicking callback must not strand the pending startup
+            // and leave shutdown waiting forever for its completion.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                hook.wrap(&ctx, &mut command)
+            }))
+            .map_err(|_| io::Error::other("server spawn hook panicked"))?
+            .map_err(io::Error::other)?;
+        }
+        let mut cmd = command.into_command().map_err(io::Error::other)?;
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = spawn_isolated(cmd)?;
@@ -282,6 +302,7 @@ impl LspClient {
         Ok(())
     }
 
+    /// Check whether the language server is still running.
     pub fn alive(&self) -> bool {
         self.child
             .lock()
@@ -289,7 +310,6 @@ impl LspClient {
             && !self.rpc.closed()
     }
 
-    #[cfg(test)]
     pub(crate) fn child_pid(&self) -> Option<u32> {
         self.child.lock().ok()?.as_ref().map(|m| m.pgid)
     }
@@ -313,6 +333,7 @@ impl LspClient {
         }
     }
 
+    /// Stop the client and reap its child process.
     pub fn shutdown(&self) {
         let Some(mut child) = self
             .child

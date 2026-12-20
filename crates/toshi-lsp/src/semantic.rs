@@ -5,7 +5,7 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use crate::{
-    LspCallEdge, LspDocumentSymbol, LspLocation, LspWorkspaceSymbol, MAX_HOVER_CHARS,
+    LspCallEdge, LspDocumentSymbol, LspError, LspLocation, LspWorkspaceSymbol, MAX_HOVER_CHARS,
     MAX_LSP_QUERY_ITEMS, MAX_SYMBOL_NAME_CHARS, is_safe_lsp_path, sanitize_lsp_multiline,
     sanitize_lsp_single_line,
 };
@@ -20,6 +20,7 @@ pub(super) const SEMANTIC_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_SYMBOL_DEPTH: usize = 32;
 
 impl LspClient {
+    /// Find definitions at a zero-based UTF-16 position.
     pub fn goto_definition(
         &self,
         canon_root: &Path,
@@ -27,9 +28,12 @@ impl LspClient {
         line: usize,
         character: usize,
         timeout: Duration,
-    ) -> Vec<LspLocation> {
-        if !self.definition || timeout.is_zero() {
-            return Vec::new();
+    ) -> Result<Vec<LspLocation>, LspError> {
+        if !self.definition {
+            return Err(LspError::UnsupportedCapability);
+        }
+        if timeout.is_zero() {
+            return Err(LspError::Timeout);
         }
         self.locations(
             canon_root,
@@ -40,6 +44,7 @@ impl LspClient {
         )
     }
 
+    /// Find definitions of the type at the cursor.
     pub fn goto_type_definition(
         &self,
         canon_root: &Path,
@@ -47,9 +52,12 @@ impl LspClient {
         line: usize,
         character: usize,
         timeout: Duration,
-    ) -> Vec<LspLocation> {
-        if !self.type_definition || timeout.is_zero() {
-            return Vec::new();
+    ) -> Result<Vec<LspLocation>, LspError> {
+        if !self.type_definition {
+            return Err(LspError::UnsupportedCapability);
+        }
+        if timeout.is_zero() {
+            return Err(LspError::Timeout);
         }
         self.locations(
             canon_root,
@@ -60,6 +68,7 @@ impl LspClient {
         )
     }
 
+    /// Find implementations at the cursor.
     pub fn goto_implementation(
         &self,
         canon_root: &Path,
@@ -67,9 +76,12 @@ impl LspClient {
         line: usize,
         character: usize,
         timeout: Duration,
-    ) -> Vec<LspLocation> {
-        if !self.implementation || timeout.is_zero() {
-            return Vec::new();
+    ) -> Result<Vec<LspLocation>, LspError> {
+        if !self.implementation {
+            return Err(LspError::UnsupportedCapability);
+        }
+        if timeout.is_zero() {
+            return Err(LspError::Timeout);
         }
         self.locations(
             canon_root,
@@ -80,24 +92,24 @@ impl LspClient {
         )
     }
 
+    /// Search symbols in the initialized workspace.
     pub fn workspace_symbols(
         &self,
         root: &Path,
         query: &str,
         max_results: usize,
         timeout: Duration,
-    ) -> Vec<LspWorkspaceSymbol> {
+    ) -> Result<Vec<LspWorkspaceSymbol>, LspError> {
         let cap = max_results.min(MAX_LSP_QUERY_ITEMS);
-        if !self.workspace_symbol || cap == 0 || timeout.is_zero() {
-            return Vec::new();
+        if !self.workspace_symbol {
+            return Err(LspError::UnsupportedCapability);
+        }
+        if timeout.is_zero() {
+            return Err(LspError::Timeout);
         }
         let start = Instant::now();
-        let Some(Value::Array(items)) =
-            self.request("workspace/symbol", json!({"query":query}), timeout)
-        else {
-            return Vec::new();
-        };
-        items
+        let items = self.request_list("workspace/symbol", json!({"query":query}), timeout)?;
+        Ok(items
             .iter()
             .take_while(|_| start.elapsed() < timeout)
             .filter_map(|item| {
@@ -116,10 +128,11 @@ impl LspClient {
                 })
             })
             .take(cap)
-            .collect()
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Search references to the identifier at the cursor.
     pub fn find_references(
         &self,
         canon_root: &Path,
@@ -129,10 +142,13 @@ impl LspClient {
         include_declaration: bool,
         max_results: usize,
         timeout: Duration,
-    ) -> Vec<LspLocation> {
+    ) -> Result<Vec<LspLocation>, LspError> {
         let cap = max_results.min(MAX_LSP_QUERY_ITEMS);
-        if !self.references || cap == 0 || timeout.is_zero() {
-            return Vec::new();
+        if !self.references {
+            return Err(LspError::UnsupportedCapability);
+        }
+        if timeout.is_zero() {
+            return Err(LspError::Timeout);
         }
         let mut params = position_params(uri, line, character);
         params["context"] = json!({"includeDeclaration": include_declaration});
@@ -146,14 +162,16 @@ impl LspClient {
         params: Value,
         cap: usize,
         timeout: Duration,
-    ) -> Vec<LspLocation> {
+    ) -> Result<Vec<LspLocation>, LspError> {
         let start = Instant::now();
-        let Some(result) = self.request(method, params, timeout) else {
-            return Vec::new();
-        };
+        let result = self
+            .request(method, params, timeout)
+            .ok_or(LspError::RequestFailed)?;
         let items = match &result {
             Value::Array(items) => items.as_slice(),
-            item => std::slice::from_ref(item),
+            Value::Null => return Ok(Vec::new()),
+            item @ Value::Object(_) => std::slice::from_ref(item),
+            _ => return Err(LspError::RequestFailed),
         };
         let mut seen = HashSet::new();
         let mut locations: Vec<_> = items
@@ -191,55 +209,65 @@ impl LspClient {
                 }
             }
         }
-        locations
+        Ok(locations)
     }
 
+    /// Return sanitized hover text when the server has any.
     pub fn hover_info(
         &self,
         uri: &str,
         line: usize,
         character: usize,
         timeout: Duration,
-    ) -> Option<String> {
-        if !self.hover || timeout.is_zero() {
-            return None;
+    ) -> Result<Option<String>, LspError> {
+        if !self.hover {
+            return Err(LspError::UnsupportedCapability);
         }
-        let result = self.request(
-            "textDocument/hover",
-            position_params(uri, line, character),
-            timeout,
-        )?;
+        if timeout.is_zero() {
+            return Err(LspError::Timeout);
+        }
+        let result = self
+            .request(
+                "textDocument/hover",
+                position_params(uri, line, character),
+                timeout,
+            )
+            .ok_or(LspError::RequestFailed)?;
+        if result.is_null() {
+            return Ok(None);
+        }
         let raw = match &result["contents"] {
             Value::Array(items) => items
                 .iter()
                 .filter_map(hover_part)
                 .collect::<Vec<_>>()
                 .join("\n\n"),
-            part => hover_part(part)?,
+            part => hover_part(part).ok_or(LspError::RequestFailed)?,
         };
         let text = sanitize_lsp_multiline(&raw, MAX_HOVER_CHARS);
-        (!text.is_empty()).then_some(text)
+        Ok((!text.is_empty()).then_some(text))
     }
 
+    /// List hierarchical or flat symbols in document order.
     pub fn document_symbols(
         &self,
         canon_root: &Path,
         uri: &str,
         max_results: usize,
         timeout: Duration,
-    ) -> Vec<LspDocumentSymbol> {
+    ) -> Result<Vec<LspDocumentSymbol>, LspError> {
         let cap = max_results.min(MAX_LSP_QUERY_ITEMS);
-        if !self.document_symbol || cap == 0 || timeout.is_zero() {
-            return Vec::new();
+        if !self.document_symbol {
+            return Err(LspError::UnsupportedCapability);
+        }
+        if timeout.is_zero() {
+            return Err(LspError::Timeout);
         }
         let params = json!({"textDocument": {"uri": uri}});
         let mut out = Vec::new();
-        if let Some(Value::Array(items)) =
-            self.request("textDocument/documentSymbol", params, timeout)
-        {
-            symbols(canon_root, &items, None, 0, cap, &mut out);
-        }
-        out
+        let items = self.request_list("textDocument/documentSymbol", params, timeout)?;
+        symbols(canon_root, &items, None, 0, cap, &mut out);
+        Ok(out)
     }
 
     pub(super) fn incoming_call_edges_via_references(
@@ -250,13 +278,13 @@ impl LspClient {
         character: usize,
         callee_symbol: String,
         remaining: Duration,
-    ) -> Vec<LspCallEdge> {
+    ) -> Result<Vec<LspCallEdge>, LspError> {
         let start = Instant::now();
         let Some(callee_path) = semantic_path(canon_root, uri) else {
-            return Vec::new();
+            return Err(LspError::InvalidPath);
         };
         let Some(callee_line) = line.checked_add(1) else {
-            return Vec::new();
+            return Err(LspError::InvalidPath);
         };
         let references = self.find_references(
             canon_root,
@@ -266,9 +294,9 @@ impl LspClient {
             false,
             MAX_LSP_QUERY_ITEMS,
             remaining.saturating_sub(start.elapsed()),
-        );
+        )?;
         let mut files: HashMap<&str, Option<String>> = HashMap::new();
-        references
+        Ok(references
             .iter()
             .take_while(|_| start.elapsed() < remaining)
             .filter(|loc| loc.path != callee_path || loc.line != callee_line)
@@ -289,7 +317,7 @@ impl LspClient {
                 callee_line,
                 callee_symbol: callee_symbol.clone(),
             })
-            .collect()
+            .collect())
     }
 }
 

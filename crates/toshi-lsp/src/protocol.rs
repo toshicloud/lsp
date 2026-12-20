@@ -1,3 +1,4 @@
+//! Bounded LSP framing and local file URI conversion.
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, ErrorKind, Read, Write};
@@ -11,15 +12,19 @@ use crate::{
 };
 use serde_json::Value;
 
+/// Maximum JSON payload size in bytes.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum header lines accepted per frame.
 pub const MAX_HEADER_LINES: usize = 32;
 const MAX_NOISE_LINES: usize = 64;
+/// Maximum header line length in bytes.
 pub const MAX_HEADER_LINE_BYTES: usize = 8192;
 
 fn invalid() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "invalid LSP frame")
 }
 
+/// Read one bounded LSP frame, returning `None` at EOF.
 pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut length = None;
     let mut buf = Vec::new();
@@ -98,10 +103,11 @@ fn is_header(line: &[u8]) -> bool {
             && key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'))
 }
 
-pub fn frame_fits(value: &Value) -> bool {
+pub(crate) fn frame_fits(value: &Value) -> bool {
     serde_json::to_vec(value).is_ok_and(|data| data.len() <= MAX_FRAME_BYTES)
 }
 
+/// Write a JSON value with LSP Content-Length framing.
 pub fn write_frame<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
     let data = serde_json::to_vec(value)?;
     if data.len() > MAX_FRAME_BYTES {
@@ -112,6 +118,7 @@ pub fn write_frame<W: Write>(writer: &mut W, value: &Value) -> io::Result<()> {
     writer.flush()
 }
 
+/// Percent-encode a local path as a file URI.
 pub fn path_to_file_uri(path: &Path) -> String {
     let mut uri = String::from("file://");
     for &byte in path.as_os_str().as_encoded_bytes() {
@@ -128,6 +135,7 @@ pub fn path_to_file_uri(path: &Path) -> String {
     uri
 }
 
+/// Decode a local file URI, rejecting invalid paths.
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     let path = rest.strip_prefix("localhost").unwrap_or(rest);
@@ -159,7 +167,7 @@ fn one_based(number: &Value) -> Option<usize> {
     usize::try_from(number.as_u64()?).ok()?.checked_add(1)
 }
 
-pub fn diagnostics(path: &str, values: &Value) -> Option<Vec<DiagnosticItem>> {
+pub(crate) fn diagnostics(path: &str, values: &Value) -> Option<Vec<DiagnosticItem>> {
     if !is_safe_lsp_path(path) {
         return None;
     }
@@ -203,11 +211,11 @@ pub fn diagnostics(path: &str, values: &Value) -> Option<Vec<DiagnosticItem>> {
         .collect()
 }
 
-pub fn confined_item(root: &Path, item: &Value) -> Option<String> {
+pub(crate) fn confined_item(root: &Path, item: &Value) -> Option<String> {
     confined_uri(root, item["uri"].as_str()?)
 }
 
-pub fn confined_uri(root: &Path, uri: &str) -> Option<String> {
+pub(crate) fn confined_uri(root: &Path, uri: &str) -> Option<String> {
     let path = file_uri_to_path(uri)?;
     let real = path.canonicalize().ok()?;
     if !real.is_file() {
@@ -216,7 +224,12 @@ pub fn confined_uri(root: &Path, uri: &str) -> Option<String> {
     Some(real.strip_prefix(root).ok()?.to_str()?.to_owned())
 }
 
-pub fn call_edge(root: &Path, item: &Value, callee: &str, call: &Value) -> Option<LspCallEdge> {
+pub(crate) fn call_edge(
+    root: &Path,
+    item: &Value,
+    callee: &str,
+    call: &Value,
+) -> Option<LspCallEdge> {
     let from = &call["from"];
     let caller_path = confined_item(root, from)?;
     edge(from, caller_path, item, callee, call)
@@ -259,13 +272,13 @@ fn edge(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum DocKey {
+pub(crate) enum DocKey {
     Path(PathBuf),
     Raw(String),
 }
 
 impl DocKey {
-    pub fn from_uri(uri: &str) -> Self {
+    pub(crate) fn from_uri(uri: &str) -> Self {
         file_uri_to_path(uri).map_or_else(|| Self::Raw(uri.into()), Self::Path)
     }
 }
@@ -286,13 +299,13 @@ struct Inbox {
 }
 
 #[derive(Default)]
-pub struct PushDiagnostics {
+pub(crate) struct PushDiagnostics {
     inbox: Mutex<Inbox>,
     changed: Condvar,
 }
 
 impl PushDiagnostics {
-    pub fn watch(&self, uri: &str) -> u64 {
+    pub(crate) fn watch(&self, uri: &str) -> u64 {
         let mut inbox = self.inbox.lock().unwrap_or_else(PoisonError::into_inner);
         inbox.notified.entry(DocKey::from_uri(uri)).or_default();
         inbox.publish_seq
@@ -314,7 +327,7 @@ impl PushDiagnostics {
         self.changed.notify_all();
     }
 
-    pub fn publish(&self, mut params: Value) {
+    pub(crate) fn publish(&self, mut params: Value) {
         let Some(uri) = params["uri"].as_str() else {
             return;
         };
@@ -344,7 +357,7 @@ impl PushDiagnostics {
         self.changed.notify_all();
     }
 
-    pub fn close(&self) {
+    pub(crate) fn close(&self) {
         self.inbox
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -352,7 +365,7 @@ impl PushDiagnostics {
         self.changed.notify_all();
     }
 
-    pub fn wait(
+    pub(crate) fn wait(
         &self,
         uri: &str,
         version: u64,

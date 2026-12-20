@@ -135,7 +135,13 @@ fn log(dir: &Fixture) -> Vec<Value> {
 }
 
 fn ready(pool: &WarmLspPool, dir: &Fixture, file: &str) -> Vec<String> {
-    let state = pool.warm_diagnostics(root(dir), file, WAIT, false);
+    let state = pool.warm_diagnostics(
+        root(dir),
+        file,
+        &crate::QueryOptions::default()
+            .with_timeout(WAIT)
+            .with_trigger_warm(false),
+    );
     let State::Ready { diagnostics, .. } = state else {
         panic!("{state:?}")
     };
@@ -167,7 +173,7 @@ fn dual_diagnostics_preserve_flycheck_and_negotiate_columns() {
         Some(2)
     );
     assert_eq!(
-        client.goto_definition(&dir.0, &uri, 0, 2, WAIT)[0].character,
+        client.goto_definition(&dir.0, &uri, 0, 2, WAIT).unwrap()[0].character,
         2
     );
     let messages = log(&dir);
@@ -269,14 +275,43 @@ fn semantic_queries_share_a_server_and_return_utf16_columns() {
     pool.ensure_ready(root, "a.ts", &config).unwrap();
     // Neither response is released until both pinned requests arrive.
     std::thread::scope(|s| {
-        let first = s.spawn(|| pool.goto_type_definition(root, "a.ts", 0, 2, &config));
-        let second = pool.goto_implementation(root, "b.ts", 0, 2, &config);
+        let first = s.spawn(|| {
+            pool.goto_type_definition(
+                root,
+                "a.ts",
+                0,
+                2,
+                &crate::QueryOptions::default().with_config(&config),
+            )
+            .into_option()
+            .unwrap()
+        });
+        let second = pool
+            .goto_implementation(
+                root,
+                "b.ts",
+                0,
+                2,
+                &crate::QueryOptions::default().with_config(&config),
+            )
+            .into_option()
+            .unwrap();
         for locations in [first.join().unwrap(), second] {
             assert_eq!(locations[0].character, 2);
             assert_eq!(locations[0].snippet.as_deref(), Some("😀hello"));
         }
     });
-    let symbols = pool.workspace_symbols(root, "a.ts", "hello", 1, &config);
+    let symbols = pool
+        .workspace_symbols(
+            root,
+            "a.ts",
+            "hello",
+            &crate::QueryOptions::default()
+                .with_max_results(1)
+                .with_config(&config),
+        )
+        .into_option()
+        .unwrap();
     assert_eq!(symbols[0].character, 2);
 }
 
@@ -290,16 +325,23 @@ fn batch_fences_old_push_for_unchanged_peer() {
         assert_eq!(ready(&pool, &dir, path)[0], "stale");
     }
     assert_eq!(
-        pool.sync_warm_documents(root(&dir), &[("b.ts", "😀hello"), ("a.ts", "😀edit")], WAIT),
+        pool.sync_warm_documents(
+            root(&dir),
+            &[("b.ts", "😀hello"), ("a.ts", "😀edit")],
+            &crate::QueryOptions::default().with_timeout(WAIT)
+        ),
         2
     );
     // Keep the new publication behind a separate notification so the old
     // snapshot cannot pass simply because the server processed the batch quickly.
     assert!(matches!(
-        pool.warm_diagnostics(root(&dir), "b.ts", Duration::from_millis(100), false),
+        pool.warm_diagnostics(root(&dir), "b.ts", &crate::QueryOptions::default().with_timeout(Duration::from_millis(100)).with_trigger_warm(false)),
         State::Unavailable { reason } if reason == "diagnostics unavailable or timed out"
     ));
-    assert_eq!(pool.notify_files_changed(root(&dir), &["b.ts"]), 1);
+    assert_eq!(
+        pool.notify_files_changed(root(&dir), &["b.ts"], &crate::QueryOptions::default()),
+        1
+    );
     assert_eq!(ready(&pool, &dir, "b.ts")[0], "updated");
 }
 
@@ -312,13 +354,23 @@ fn save_only_disk_content_and_close_before_reopening() {
     pool.ensure_ready(root, "a.ts", &config).unwrap();
     ready(&pool, &dir, "a.ts");
     assert_eq!(
-        pool.sync_warm_documents(root, &[("a.ts", "😀edit")], WAIT),
+        pool.sync_warm_documents(
+            root,
+            &[("a.ts", "😀edit")],
+            &crate::QueryOptions::default().with_timeout(WAIT)
+        ),
         1
     );
-    assert_eq!(pool.notify_files_changed(root, &["a.ts"]), 1);
+    assert_eq!(
+        pool.notify_files_changed(root, &["a.ts"], &crate::QueryOptions::default()),
+        1
+    );
     fs::write(dir.0.join("a.ts"), "😀edit").unwrap();
     ready(&pool, &dir, "a.ts");
-    assert_eq!(pool.close_documents(root, &["a.ts"]), 1);
+    assert_eq!(
+        pool.close_documents(root, &["a.ts"], &crate::QueryOptions::default()),
+        1
+    );
     ready(&pool, &dir, "a.ts");
     let log = log(&dir);
     let methods: Vec<_> = log.iter().filter_map(|m| m["method"].as_str()).collect();
@@ -339,7 +391,7 @@ fn save_only_disk_content_and_close_before_reopening() {
             .get("previousResultId")
             .is_none()
     );
-    pool.restart(root, "typescript");
+    pool.restart(root, "typescript", &crate::QueryOptions::default());
     assert!(!pool.wait_for_start());
     pool.ensure_ready(root, "a.ts", &config).unwrap();
     assert!(pool.wait_for_start());
@@ -359,7 +411,13 @@ fn saturated_warmups_are_rejected_and_shutdown_interrupts_initialize() {
     fs::write(nested.join("a.ts"), "").unwrap();
     fs::write(nested.join("package.json"), "{}").unwrap();
     assert!(matches!(
-        pool.warm_diagnostics(root(&dir), "a.ts", WAIT, true),
+        pool.warm_diagnostics(
+            root(&dir),
+            "a.ts",
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true)
+        ),
         State::Warming { .. }
     ));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -374,11 +432,101 @@ fn saturated_warmups_are_rejected_and_shutdown_interrupts_initialize() {
     worker.join().unwrap();
     let _socket = connected.unwrap().unwrap();
     assert!(matches!(
-        pool.warm_diagnostics(nested.to_str().unwrap(), "a.ts", WAIT, true),
+        pool.warm_diagnostics(nested.to_str().unwrap(), "a.ts", &crate::QueryOptions::default().with_timeout(WAIT).with_trigger_warm(true)),
         State::Unavailable { reason } if reason == "warmup capacity reached"
     ));
     let start = Instant::now();
     pool.shutdown();
     assert!(start.elapsed() < Duration::from_secs(2));
     assert!(!pool.reaper_started());
+}
+
+#[test]
+fn wait_ready_applies_hook_and_status_tracks_one_generation() {
+    use crate::{CommandSpec, LspError, QueryOptions, SpawnContext};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let dir = Fixture::new();
+    let seen = Arc::new(AtomicUsize::new(0));
+    let calls = seen.clone();
+    let hook = move |ctx: &SpawnContext<'_>, cmd: &mut CommandSpec| -> Result<(), LspError> {
+        assert!(ctx.trusted);
+        assert_eq!(ctx.root, cmd.current_dir);
+        assert_eq!(ctx.server_id, "gopls");
+        assert!(cmd.env.iter().any(|(k, v)| k == "GOENV" && v == "off"));
+        calls.fetch_add(1, Ordering::Relaxed);
+        cmd.args.insert(
+            0,
+            std::mem::replace(&mut cmd.program, "/usr/bin/env".into()),
+        );
+        Ok(())
+    };
+    let config = LspPoolConfig::default()
+        .with_overrides(vec![spec(&dir, "")])
+        .with_trusted_roots(vec![dir.0.clone()])
+        .with_spawn_hook(Arc::new(hook));
+    let pool = WarmLspPool::with_config(config);
+    let opts = QueryOptions::default()
+        .with_wait_ready(true)
+        .with_timeout(WAIT);
+    let bridge: &dyn LspBridge = &pool;
+    assert_eq!(
+        bridge.resolve_symbol(root(&dir), "a.ts", "hello", &opts),
+        Some((0, 2))
+    );
+    for _ in 0..2 {
+        assert!(matches!(
+            bridge.warm_diagnostics(root(&dir), "a.ts", &opts),
+            State::Ready { .. }
+        ));
+    }
+    let status = pool.status();
+    assert_eq!(status.warming, 0);
+    assert_eq!(status.clients.len(), 1);
+    let client = &status.clients[0];
+    assert_eq!(client.server_id, "gopls");
+    assert_eq!(client.languages, ["typescript"]);
+    assert!(client.pid.is_some());
+    #[cfg(target_os = "linux")]
+    assert!(client.rss_bytes.is_some_and(|rss| rss > 0));
+    assert_eq!(seen.load(Ordering::Relaxed), 1);
+    pool.shutdown();
+    assert!(pool.status().clients.is_empty());
+}
+
+#[test]
+fn hook_can_veto_before_launch_and_untrusted_commands_never_reach_it() {
+    use crate::{CommandSpec, LspError, SpawnContext};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let dir = Fixture::new();
+    let seen = Arc::new(AtomicBool::new(false));
+    let called = seen.clone();
+    let hook = move |_: &SpawnContext<'_>, _: &mut CommandSpec| {
+        called.store(true, Ordering::Release);
+        Err(LspError::InvalidConfig {
+            message: "veto".into(),
+        })
+    };
+    let config = LspPoolConfig::default()
+        .with_overrides(vec![spec(&dir, "")])
+        .with_spawn_hook(Arc::new(hook));
+    let blocked = WarmLspPool::with_config(config.clone());
+    assert!(matches!(
+        blocked.ensure_ready(root(&dir), "a.ts", &LspConfig::default()),
+        Err(LspError::UntrustedWorkspace { .. })
+    ));
+    assert!(!seen.load(Ordering::Acquire));
+    let trusted = WarmLspPool::with_config(config.with_trusted_roots(vec![dir.0.clone()]));
+    assert!(
+        trusted
+            .ensure_ready(root(&dir), "a.ts", &LspConfig::default())
+            .is_err()
+    );
+    assert!(seen.load(Ordering::Acquire));
+    assert!(!dir.0.join("log").exists());
 }

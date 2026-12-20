@@ -54,6 +54,7 @@ impl Drop for DocPin<'_> {
 }
 
 impl LspClient {
+    /// Acquire a bounded document synchronization lease.
     pub fn documents(&self, timeout: Duration) -> Option<Documents<'_>> {
         Some(Documents {
             client: self,
@@ -103,6 +104,7 @@ impl LspClient {
         .is_some()
     }
 
+    /// Collect diagnostics for the synchronized document version.
     pub fn query_diagnostics(
         &self,
         uri: &str,
@@ -299,6 +301,7 @@ impl<'a> Documents<'a> {
         (!wait.timed_out()).then_some(table)
     }
 
+    /// Publish full document text and return its version and diagnostics sequence.
     pub fn sync(&mut self, uri: &str, language: &str, text: &str) -> Option<(u64, u64)> {
         self.sync_with_saved(uri, language, text, true)
     }

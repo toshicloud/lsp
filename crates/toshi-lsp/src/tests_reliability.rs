@@ -115,7 +115,13 @@ fn tsserver_pinned_outside_repo_unless_trusted() {
     fs::write(root.join("file.ts"), "").unwrap();
     let trusted = pool(spec.clone(), vec![dir.0.clone()]);
     assert!(matches!(
-        trusted.warm_diagnostics(root.to_str().unwrap(), "file.ts", WAIT, true),
+        trusted.warm_diagnostics(
+            root.to_str().unwrap(),
+            "file.ts",
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true)
+        ),
         State::Warming { .. }
     ));
     assert!(trusted.wait_for_start());
@@ -144,8 +150,15 @@ fn pyright_gate_checks_both_configs_and_trust_before_warmup() {
     let dir = Fixture::new();
     let root = dir.dir("repo");
     fs::write(root.join("file.py"), "").unwrap();
-    let query =
-        |pool: &WarmLspPool| pool.warm_diagnostics(root.to_str().unwrap(), "file.py", WAIT, true);
+    let query = |pool: &WarmLspPool| {
+        pool.warm_diagnostics(
+            root.to_str().unwrap(),
+            "file.py",
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true),
+        )
+    };
     for (server, file, text) in [
         (
             "pyright-langserver",
@@ -586,7 +599,15 @@ fn shutdown_does_not_signal_after_try_wait_reaps_leader() {
 fn nearest_workspace_is_shared_but_diagnostics_are_caller_relative_and_clients_lru() {
     let dir = Fixture::new();
     let pool = pool(dir.server("mock", ""), vec![dir.0.clone()]);
-    let query = |path: &Path| pool.warm_diagnostics(path.to_str().unwrap(), "file.ts", WAIT, true);
+    let query = |path: &Path| {
+        pool.warm_diagnostics(
+            path.to_str().unwrap(),
+            "file.ts",
+            &crate::QueryOptions::default()
+                .with_timeout(WAIT)
+                .with_trigger_warm(true),
+        )
+    };
     let warm = |path: &Path| {
         assert!(matches!(query(path), State::Warming { .. }));
         assert!(pool.wait_for_start());

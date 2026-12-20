@@ -11,8 +11,8 @@ use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::LspCallEdge;
 use crate::protocol::{self, DocKey};
+use crate::{LspCallEdge, LspError};
 use serde_json::{Value, json};
 
 use process::ManagedChild;
@@ -29,6 +29,7 @@ pub use diagnostics::Documents;
 use diagnostics::{CachedPull, DocTable};
 pub use positions::PositionEncoding;
 
+/// One initialized language server and its synchronized documents.
 pub struct LspClient {
     root: PathBuf,
     child: Mutex<Option<ManagedChild>>,
@@ -56,6 +57,20 @@ pub struct LspClient {
 }
 
 impl LspClient {
+    pub(crate) fn request_list(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Vec<Value>, LspError> {
+        match self.request(method, params, timeout) {
+            Some(Value::Null) => Ok(Vec::new()),
+            Some(Value::Array(items)) => Ok(items),
+            _ => Err(LspError::RequestFailed),
+        }
+    }
+
+    /// Find incoming calls, falling back to filtered references.
     pub fn incoming_call_edges(
         &self,
         canon_root: &Path,
@@ -63,7 +78,7 @@ impl LspClient {
         line: usize,
         character: usize,
         timeout: Duration,
-    ) -> Vec<LspCallEdge> {
+    ) -> Result<Vec<LspCallEdge>, LspError> {
         let start = Instant::now();
         let remaining = || {
             timeout
@@ -71,8 +86,8 @@ impl LspClient {
                 .saturating_sub(start.elapsed())
         };
         if !self.hierarchy {
-            if !self.references || remaining().is_zero() {
-                return Vec::new();
+            if !self.references {
+                return Err(LspError::UnsupportedCapability);
             }
             let name = self
                 .open_text(uri)
@@ -95,6 +110,7 @@ impl LspClient {
         )
     }
 
+    /// Find outgoing calls using the server's call hierarchy.
     pub fn outgoing_call_edges(
         &self,
         canon_root: &Path,
@@ -102,7 +118,7 @@ impl LspClient {
         line: usize,
         character: usize,
         timeout: Duration,
-    ) -> Vec<LspCallEdge> {
+    ) -> Result<Vec<LspCallEdge>, LspError> {
         self.hierarchy_edges(
             canon_root,
             (uri, line, character),
@@ -119,43 +135,36 @@ impl LspClient {
         timeout: Duration,
         method: &str,
         parse: impl Fn(&Path, &Value, &str, &Value) -> Option<LspCallEdge>,
-    ) -> Vec<LspCallEdge> {
+    ) -> Result<Vec<LspCallEdge>, LspError> {
         let start = Instant::now();
         let remaining = || timeout.saturating_sub(start.elapsed());
         let mut edges = Vec::new();
-        if !self.hierarchy || timeout.is_zero() {
-            return edges;
+        if !self.hierarchy {
+            return Err(LspError::UnsupportedCapability);
         }
         let params =
             json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}});
-        let Some(Value::Array(items)) =
-            self.request("textDocument/prepareCallHierarchy", params, remaining())
-        else {
-            return edges;
-        };
+        let items = self.request_list("textDocument/prepareCallHierarchy", params, remaining())?;
         for item in items {
             if remaining().is_zero() {
-                break;
+                return Err(LspError::Timeout);
             }
             let Some(path) = protocol::confined_item(canon_root, &item) else {
                 continue;
             };
-            let Some(Value::Array(calls)) = self.request(method, json!({"item":item}), remaining())
-            else {
-                continue;
-            };
+            let calls = self.request_list(method, json!({"item":item}), remaining())?;
             for call in calls {
                 if remaining().is_zero() {
-                    return edges;
+                    return Err(LspError::Timeout);
                 }
                 if let Some(edge) = parse(canon_root, &item, &path, &call) {
                     edges.push(edge);
                     if edges.len() == crate::MAX_LSP_QUERY_ITEMS {
-                        return edges;
+                        return Ok(edges);
                     }
                 }
             }
         }
-        edges
+        Ok(edges)
     }
 }

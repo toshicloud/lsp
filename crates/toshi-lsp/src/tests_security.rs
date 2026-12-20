@@ -330,12 +330,13 @@ fn untrusted_servers_require_a_known_executable_not_just_an_id() {
     let pool = WarmLspPool::with_config(LspPoolConfig::default());
     let config = serde_json::from_value(json!({"servers":{"rust":{"command":"python3"}}})).unwrap();
     assert!(matches!(
-        pool.warm_diagnostics_with_config(
+        pool.warm_diagnostics(
             dir.to_str().unwrap(),
             "lib.rs",
-            Duration::ZERO,
-            true,
-            &config
+            &crate::QueryOptions::default()
+                .with_timeout(Duration::ZERO)
+                .with_trigger_warm(true)
+                .with_config(&config)
         ),
         State::Unavailable { .. }
     ));
@@ -616,7 +617,13 @@ fn live_rust_lsp_receives_safe_init_options_scrubbed_env_and_kills_grandchild_gr
     }));
     let root = ws.to_str().unwrap();
     assert!(matches!(
-        pool.warm_diagnostics(root, "lib.rs", Duration::from_secs(2), true),
+        pool.warm_diagnostics(
+            root,
+            "lib.rs",
+            &crate::QueryOptions::default()
+                .with_timeout(Duration::from_secs(2))
+                .with_trigger_warm(true)
+        ),
         State::Warming { .. }
     ));
     assert!(pool.wait_for_start());
@@ -702,7 +709,13 @@ fn disabled_queries_skip_warm_server_and_diagnostics_sanitize_untrusted_text() {
     }));
     let root = ws.to_str().unwrap();
     assert!(matches!(
-        pool.warm_diagnostics(root, "lib.rs", Duration::from_secs(2), true),
+        pool.warm_diagnostics(
+            root,
+            "lib.rs",
+            &crate::QueryOptions::default()
+                .with_timeout(Duration::from_secs(2))
+                .with_trigger_warm(true)
+        ),
         State::Warming { .. }
     ));
     assert!(pool.wait_for_start());
@@ -712,21 +725,48 @@ fn disabled_queries_skip_warm_server_and_diagnostics_sanitize_untrusted_text() {
         ..Default::default()
     };
     let timeout = Duration::from_secs(2);
-    assert!(
-        pool.incoming_call_edges_with_config(root, CALLEE, 0, 7, timeout, &disabled)
-            .is_empty()
-    );
+    assert!(matches!(
+        pool.incoming_call_edges(
+            root,
+            CALLEE,
+            0,
+            7,
+            &crate::QueryOptions::default()
+                .with_timeout(timeout)
+                .with_trigger_warm(false)
+                .with_config(&disabled)
+        ),
+        crate::LspQueryState::Unavailable(_)
+    ));
     assert_eq!(
-        pool.sync_warm_documents_with_config(root, &[(CALLEE, "BROKEN")], timeout, &disabled),
+        pool.sync_warm_documents(
+            root,
+            &[(CALLEE, "BROKEN")],
+            &crate::QueryOptions::default()
+                .with_timeout(timeout)
+                .with_config(&disabled)
+        ),
         0
     );
     assert!(matches!(
-        pool.warm_diagnostics_with_config(root, CALLEE, timeout, true, &disabled),
+        pool.warm_diagnostics(
+            root,
+            CALLEE,
+            &crate::QueryOptions::default()
+                .with_timeout(timeout)
+                .with_trigger_warm(true)
+                .with_config(&disabled)
+        ),
         State::Unavailable { .. }
     ));
     fs::write(ws.join(CALLEE), "pub fn greet() {}\npub fn BROKEN() {}\n").unwrap();
-    let State::Ready { diagnostics, .. } = pool.warm_diagnostics(root, CALLEE, timeout, false)
-    else {
+    let State::Ready { diagnostics, .. } = pool.warm_diagnostics(
+        root,
+        CALLEE,
+        &crate::QueryOptions::default()
+            .with_timeout(timeout)
+            .with_trigger_warm(false),
+    ) else {
         panic!("expected diagnostics from warm server");
     };
     assert_eq!(diagnostics.len(), 1);

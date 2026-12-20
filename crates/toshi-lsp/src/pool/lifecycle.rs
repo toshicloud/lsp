@@ -6,19 +6,20 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use super::{Entry, PoolKey, Target, WarmLspPool, resolve_confined_path, unavailable};
+use super::status::{Sample, process_rss_bytes, select_rss_evictions};
+use super::{Entry, LspPoolConfig, PoolKey, Target, WarmLspPool, resolve_confined_path};
 use crate::client::LspClient;
 use crate::detect::ServerSpec;
 use crate::protocol::path_to_file_uri;
 use crate::trust::security_boundary;
-use crate::{DISABLED_REASON, LspBridge, LspConfig, LspDiagnosticsState as State};
+use crate::{LspConfig, LspError, QueryOptions, SpawnHook};
 
 #[derive(Default)]
 pub(super) struct Registry {
     pub(super) clients: HashMap<PoolKey, Entry>,
-    warming: HashMap<PoolKey, Arc<AtomicBool>>,
+    pub(super) warming: HashMap<PoolKey, Arc<AtomicBool>>,
     warmups: Vec<JoinHandle<()>>,
-    languages: HashMap<PoolKey, HashSet<String>>,
+    pub(super) languages: HashMap<PoolKey, HashSet<String>>,
     failures: HashMap<PoolKey, (u32, Instant)>,
     retired: Vec<Arc<LspClient>>,
     next_epoch: u64,
@@ -48,15 +49,23 @@ pub(super) struct Shared {
     pub(super) changed: Condvar,
     ttl: Duration,
     max_clients: usize,
+    max_total_rss_bytes: Option<u64>,
+    spawn_hook: Option<Arc<dyn SpawnHook>>,
 }
 
 impl Shared {
-    pub(super) fn new(ttl: Duration, max_clients: usize) -> Self {
+    pub(super) fn new(config: &LspPoolConfig) -> Self {
         Self {
             registry: Mutex::default(),
             changed: Condvar::new(),
-            ttl,
-            max_clients,
+            ttl: config.idle_ttl,
+            max_clients: config.max_clients.max(1),
+            max_total_rss_bytes: if cfg!(target_os = "linux") {
+                config.max_total_rss_bytes
+            } else {
+                None
+            },
+            spawn_hook: config.spawn_hook.clone(),
         }
     }
 
@@ -75,6 +84,7 @@ impl Shared {
                 timeout,
                 key.4,
                 Some(&cancel),
+                self.spawn_hook.as_deref(),
             );
             registry = self.lock();
             if registry.shutting_down || cancel.load(Ordering::Acquire) {
@@ -142,6 +152,42 @@ impl Shared {
                     true
                 }
             });
+            if !stop
+                && let Some(limit) = self.max_total_rss_bytes
+                && !reg.clients.is_empty()
+            {
+                let snapshot: Vec<_> = reg
+                    .clients
+                    .iter()
+                    .map(|(key, entry)| (key.clone(), entry.epoch, entry.client.clone()))
+                    .collect();
+                drop(reg);
+                let samples = snapshot
+                    .into_iter()
+                    .filter_map(|(key, epoch, client)| {
+                        let bytes = process_rss_bytes(client.child_pid()?)?;
+                        Some(Sample { key, epoch, bytes })
+                    })
+                    .collect();
+                reg = self.lock();
+                let evictions = select_rss_evictions(samples, limit, |key| {
+                    reg.clients
+                        .get(key)
+                        .map(|entry| (entry.epoch, entry.last_used))
+                });
+                for key in evictions {
+                    if let Some(entry) = reg.clients.remove(&key) {
+                        reg.languages.remove(&key);
+                        retired.push(entry.client);
+                    }
+                }
+                // A notification can race with the unlocked sampling phase.
+                if reg.shutting_down || !reg.retired.is_empty() {
+                    reg.retired.extend(retired);
+                    continue;
+                }
+                wait = wait.min(Duration::from_secs(15)).min(self.ttl);
+            }
             if !retired.is_empty() {
                 drop(reg);
                 for client in retired {
@@ -176,11 +222,11 @@ impl WarmLspPool {
         Ok(())
     }
 
-    pub(super) fn acquire(&self, target: &Target, trigger: bool) -> Result<Entry, State> {
+    pub(super) fn acquire(&self, target: &Target, trigger: bool) -> Result<Entry, LspError> {
         let mut registry = self.shared.lock();
         let key = &target.key;
         if registry.shutting_down {
-            return Err(unavailable("pool shut down"));
+            return Err(LspError::Shutdown);
         }
         if registry.clients.contains_key(key) || registry.warming.contains_key(key) {
             registry
@@ -193,7 +239,9 @@ impl WarmLspPool {
             if !entry.client.alive() {
                 registry.failed(key);
                 self.shared.changed.notify_all();
-                return Err(unavailable("server exited"));
+                return Err(LspError::SpawnFailed {
+                    message: "server exited".into(),
+                });
             }
             if entry.last_used.elapsed() < self.shared.ttl {
                 entry.last_used = Instant::now();
@@ -205,27 +253,30 @@ impl WarmLspPool {
                 self.shared.changed.notify_all();
             }
         }
-        let warming = || State::Warming {
-            server: key.1.clone(),
-        };
         if registry.warming.contains_key(key) {
-            return Err(warming());
+            return Err(LspError::Warming);
         }
         if registry
             .failures
             .get(key)
             .is_some_and(|(_, until)| *until > Instant::now())
         {
-            return Err(unavailable("server in crash cooldown"));
+            return Err(LspError::Cooldown);
         }
         if !trigger {
-            return Err(unavailable("server cold"));
+            return Err(LspError::SpawnFailed {
+                message: "server cold".into(),
+            });
         }
         if registry.warming.len() >= self.shared.max_clients {
-            return Err(unavailable("warmup capacity reached"));
+            return Err(LspError::SpawnFailed {
+                message: "warmup capacity reached".into(),
+            });
         }
         if self.ensure_reaper_started().is_err() {
-            return Err(unavailable("reaper startup failed"));
+            return Err(LspError::SpawnFailed {
+                message: "reaper startup failed".into(),
+            });
         }
         let cancel = Arc::new(AtomicBool::new(false));
         registry.warming.insert(key.clone(), cancel.clone());
@@ -246,45 +297,55 @@ impl WarmLspPool {
             registry.warming.remove(key);
             self.shared.changed.notify_all();
             registry.languages.remove(key);
-            return Err(unavailable("warmup failed"));
+            return Err(LspError::SpawnFailed {
+                message: "warmup failed".into(),
+            });
         };
         registry.warmups.push(handle);
-        Err(warming())
+        Err(LspError::Warming)
     }
 
-    /// Start the provider for this file, waiting up to the configured connection timeout.
-    /// Unlike diagnostics, this does not require the server to publish any results.
-    pub fn ensure_ready(&self, root: &str, path: &str, config: &LspConfig) -> Result<(), String> {
-        if !self.is_enabled(config) {
-            return Err(DISABLED_REASON.into());
+    pub(super) fn acquire_query(
+        &self,
+        target: &Target,
+        opts: &QueryOptions<'_>,
+        budget: Duration,
+    ) -> Result<Entry, LspError> {
+        if budget.is_zero() {
+            return Err(LspError::Timeout);
         }
-        let reason = |state| match state {
-            State::Unavailable { reason } => reason,
-            _ => unreachable!("only unavailable targets have no provider"),
-        };
-        let target = self.target(root, path, config).map_err(reason)?;
-        match self.acquire(&target, true) {
-            Ok(_) => return Ok(()),
-            Err(State::Warming { .. }) => {}
-            Err(state) => return Err(reason(state)),
+        match self.acquire(target, opts.trigger_warm) {
+            Err(LspError::Warming) if opts.wait_ready => {}
+            other => return other,
         }
         let (registry, _) = self
             .shared
             .changed
-            .wait_timeout_while(self.shared.lock(), self.connect_timeout, |r| {
+            .wait_timeout_while(self.shared.lock(), budget.min(self.connect_timeout), |r| {
                 r.warming.contains_key(&target.key) && !r.shutting_down
             })
             .unwrap_or_else(PoisonError::into_inner);
         if registry.shutting_down {
-            return Err("pool shut down".into());
+            return Err(LspError::Shutdown);
         }
         if registry.warming.contains_key(&target.key) {
-            return Err("language server startup timed out".into());
+            return Err(LspError::Timeout);
         }
         if !registry.clients.contains_key(&target.key) {
-            return Err("language server failed to start".into());
+            return Err(LspError::SpawnFailed {
+                message: "language server failed to start".into(),
+            });
         }
-        Ok(())
+        drop(registry);
+        self.acquire(target, false)
+    }
+
+    /// Wait up to the pool connection timeout for initialization, without requesting diagnostics.
+    pub fn ensure_ready(&self, root: &str, path: &str, config: &LspConfig) -> Result<(), LspError> {
+        let target = self.target(root, path, config)?;
+        let opts = QueryOptions::default().with_wait_ready(true);
+        self.acquire_query(&target, &opts, self.connect_timeout)
+            .map(|_| ())
     }
 
     /// Wait up to five seconds for pending warmups to finish, then report
@@ -311,7 +372,7 @@ impl WarmLspPool {
     }
 
     /// Retire the workspace's provider for a language. The next query starts it again.
-    pub fn restart(&self, root: &str, language: &str) {
+    pub(super) fn retire_language(&self, root: &str, language: &str) {
         let Ok(root) = Path::new(root).canonicalize() else {
             return;
         };
@@ -366,7 +427,7 @@ impl WarmLspPool {
     }
 
     /// Notify warm workspaces of changed files on disk. Returns the number of servers notified.
-    pub fn notify_files_changed(&self, root: &str, paths: &[&str]) -> usize {
+    pub(super) fn notify_warm_files(&self, root: &str, paths: &[&str]) -> usize {
         self.warm_files(root, paths)
             .into_iter()
             .map(|(client, uris)| {
@@ -380,13 +441,14 @@ impl WarmLspPool {
     }
 
     /// Close unpinned documents and discard their cached diagnostics. Returns the number closed.
-    pub fn close_documents(&self, root: &str, paths: &[&str]) -> usize {
+    pub(super) fn close_warm_documents(&self, root: &str, paths: &[&str]) -> usize {
         self.warm_files(root, paths)
             .into_iter()
             .map(|(client, uris)| uris.iter().filter(|uri| client.close_document(uri)).count())
             .sum()
     }
 
+    /// Stop admitting work, cancel startup and reap all children.
     pub fn shutdown(&self) {
         let mut registry = self.shared.lock();
         registry.shutting_down = true;
