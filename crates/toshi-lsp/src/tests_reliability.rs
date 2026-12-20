@@ -19,10 +19,10 @@ use crate::trust::{is_trusted_root, read_bounded, workspace_root};
 
 const WAIT: Duration = Duration::from_secs(3);
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
             "toshi-lsp-{}-{}",
@@ -368,6 +368,11 @@ fn pyright_extends_rejects_unsafe_missing_or_cyclic_bases() {
 const MOCK: &str = r#"
 import json,sys,time
 mode=sys.argv[1]
+if mode=='crash':
+    sys.stderr.write('discarded'+'x'*9000+'\x1b[31mstartup\u202e\U000e0041\nfailed\x1b[0m')
+    sys.exit(1)
+issue=dict(message='issue',range=dict(start=dict(line=1,character=2)))
+if mode in ('push-null','pull-null'): issue['severity']=None
 def send(msg):
     raw=json.dumps(dict(msg,jsonrpc='2.0')).encode()
     sys.stdout.buffer.write(('Content-Length: %d\r\n\r\n'%len(raw)).encode()+raw)
@@ -396,7 +401,20 @@ while True:
     elif mid=='edit':
         store('edit',msg['result'])
         if mode=='progress': progress('begin')
-        send(dict(id=init,result=dict(capabilities=dict(diagnosticProvider={}))))
+        caps={} if mode=='push-null' else dict(diagnosticProvider={})
+        send(dict(id=init,result=dict(capabilities=caps)))
+    elif method=='initialized' and mode=='orphan':
+        import fcntl,subprocess
+        lock=open('grandchild.lock','w')
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        subprocess.Popen([sys.executable,'-c','import time; time.sleep(15)'],
+                         pass_fds=(lock.fileno(),),stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        break
+    elif method=='textDocument/didOpen' and mode=='push-null':
+        doc=msg['params']['textDocument']
+        send(dict(id=None,method='textDocument/publishDiagnostics',
+                  params=dict(uri=doc['uri'],version=doc['version'],diagnostics=[issue])))
     elif method=='initialized' and mode=='exit': break
     elif method=='textDocument/didOpen' and mode=='progress':
         import select
@@ -410,7 +428,7 @@ while True:
         elif mode=='retry' and n in (4,5):
             send(dict(id=mid,result=dict(kind='unchanged',resultId=str(n))))
         else:
-            send(dict(id=mid,result=dict(kind='full',resultId=str(n),items=[dict(message='issue',range=dict(start=dict(line=1,character=2)))])))
+            send(dict(id=mid,result=dict(kind='full',resultId=str(n),items=[issue])))
 "#;
 
 fn log(dir: &Path) -> Vec<Value> {
@@ -597,5 +615,95 @@ fn rust_and_go_prefer_workspace_to_nested_member() {
     dir.dir(".git");
     for lang in ["rust", "go"] {
         assert_eq!(workspace_root(&member, &file, lang), dir.0);
+    }
+}
+
+#[test]
+fn framing_skips_bounded_banners_and_reads_large_bodies_incrementally() {
+    use crate::protocol::read_frame;
+    use std::io::{self, BufReader, Read};
+
+    let frame = "Content-Length: 2\r\n\r\n{}";
+    let noisy = format!("server ready ✓\n\nstarting up\r\n{frame}{frame}");
+    let mut input = noisy.as_bytes();
+    assert_eq!(read_frame(&mut input).unwrap(), Some(json!({})));
+    assert_eq!(read_frame(&mut input).unwrap(), Some(json!({})));
+    let excessive = format!("{}{frame}", "noise\n".repeat(65));
+    assert!(read_frame(&mut excessive.as_bytes()).is_err());
+
+    struct ShortBody;
+    impl Read for ShortBody {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            assert!(buf.len() <= 64 * 1024, "requested entire advertised body");
+            Ok(0)
+        }
+    }
+    let truncated = format!("Content-Length: {MAX_FRAME_BYTES}\r\n\r\n{{}}");
+    let mut reader = BufReader::new(truncated.as_bytes().chain(ShortBody));
+    assert_eq!(
+        read_frame(&mut reader).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+}
+
+#[test]
+fn null_severity_survives_push_and_pull_and_null_id_is_a_notification() {
+    for mode in ["push-null", "pull-null"] {
+        let dir = Fixture::new();
+        let client =
+            LspClient::spawn_for_root(&dir.0, &dir.server("mock", mode), WAIT, true).unwrap();
+        let uri = path_to_file_uri(&dir.0.join("file.py"));
+        let (version, seq) = client
+            .documents(WAIT)
+            .unwrap()
+            .sync(&uri, "python", "")
+            .unwrap();
+        let items = client.query_diagnostics(&uri, version, seq, WAIT).unwrap();
+        assert_eq!(items[0].severity, crate::DiagnosticSeverity::Error);
+        assert_eq!(items[0].message, "issue");
+        let messages = log(&dir.0);
+        assert_eq!(messages[0]["method"], "initialize");
+        assert_eq!(messages[0]["id"], 1);
+    }
+}
+
+#[test]
+fn initialization_failure_reports_only_sanitized_stderr_tail() {
+    let dir = Fixture::new();
+    let error = LspClient::spawn_for_root(&dir.0, &dir.server("mock", "crash"), WAIT, true)
+        .err()
+        .expect("server crashed")
+        .to_string();
+    assert!(error.contains("LSP initialize failed"));
+    assert!(error.ends_with("startup failed"));
+    assert!(!error.contains("discarded"));
+    assert!(!error.contains(['\x1b', '\u{202e}', '\u{e0041}', '\n']));
+    assert!(error.len() <= 8192 + 64);
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_kills_group_even_when_alive_reaped_the_leader() {
+    let dir = Fixture::new();
+    let client =
+        LspClient::spawn_for_root(&dir.0, &dir.server("mock", "orphan"), WAIT, true).unwrap();
+    let start = Instant::now();
+    while !client.reaped() && start.elapsed() < WAIT {
+        client.alive();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(client.reaped());
+    // The grandchild holds an exclusive lock until it exits. This works even
+    // when the system has not yet collected its exit status.
+    let lock = fs::File::open(dir.0.join("grandchild.lock")).unwrap();
+    assert!(matches!(
+        lock.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    client.shutdown();
+    let start = Instant::now();
+    while let Err(error) = lock.try_lock() {
+        assert!(start.elapsed() < WAIT, "grandchild still running: {error}");
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
