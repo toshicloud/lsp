@@ -263,7 +263,7 @@ impl WarmLspPool {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Whether the pool currently has a background reaper thread.
     pub fn reaper_started(&self) -> bool {
         self.reaper.lock().unwrap().is_some()
     }
@@ -436,7 +436,8 @@ impl WarmLspPool {
         query(&entry.client, &target.caller_root, &uri, remaining)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    /// Wait up to five seconds for pending warmups to finish, then report
+    /// whether the pool has any clients. This does not start a server.
     pub fn wait_for_start(&self) -> bool {
         let reg = self.shared.lock();
         let (reg, _) = self
