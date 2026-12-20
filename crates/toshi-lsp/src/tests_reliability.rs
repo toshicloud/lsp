@@ -237,7 +237,7 @@ fn path_lists_and_executables_reject_workspace_aliases() {
     for name in ["PATH", "NODE_PATH", "GOPATH"] {
         assert_eq!(env[&OsString::from(name)], safe.as_os_str());
     }
-    assert_eq!(env.len(), 9);
+    assert_eq!(env.len(), 10);
     for (key, value) in [
         ("GOTOOLCHAIN", "local"),
         ("GOPROXY", "off"),
@@ -245,6 +245,7 @@ fn path_lists_and_executables_reject_workspace_aliases() {
         ("CGO_ENABLED", "0"),
         ("GOVCS", "all:off"),
         ("GOENV", "off"),
+        ("GOMEMLIMIT", "2GiB"),
     ] {
         assert_eq!(env[&OsString::from(key)], value);
     }

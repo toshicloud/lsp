@@ -5,14 +5,16 @@ use std::path::{Component, Path};
 use std::time::{Duration, Instant};
 
 use crate::{
-    LspCallEdge, LspDocumentSymbol, LspLocation, MAX_HOVER_CHARS, MAX_LSP_QUERY_ITEMS,
-    MAX_SYMBOL_NAME_CHARS, is_safe_lsp_path, sanitize_lsp_multiline, sanitize_lsp_single_line,
+    LspCallEdge, LspDocumentSymbol, LspLocation, LspWorkspaceSymbol, MAX_HOVER_CHARS,
+    MAX_LSP_QUERY_ITEMS, MAX_SYMBOL_NAME_CHARS, is_safe_lsp_path, sanitize_lsp_multiline,
+    sanitize_lsp_single_line,
 };
 use serde_json::{Value, json};
 
 use super::client::LspClient;
 use super::protocol::{MAX_FRAME_BYTES, confined_uri};
 use super::trust::read_bounded;
+use crate::source::{ident, split_lines_lsp};
 
 pub(super) const SEMANTIC_TIMEOUT: Duration = Duration::from_millis(1500);
 const MAX_SYMBOL_DEPTH: usize = 32;
@@ -36,6 +38,85 @@ impl LspClient {
             MAX_LSP_QUERY_ITEMS,
             timeout,
         )
+    }
+
+    pub fn goto_type_definition(
+        &self,
+        canon_root: &Path,
+        uri: &str,
+        line: usize,
+        character: usize,
+        timeout: Duration,
+    ) -> Vec<LspLocation> {
+        if !self.type_definition || timeout.is_zero() {
+            return Vec::new();
+        }
+        self.locations(
+            canon_root,
+            "textDocument/typeDefinition",
+            position_params(uri, line, character),
+            MAX_LSP_QUERY_ITEMS,
+            timeout,
+        )
+    }
+
+    pub fn goto_implementation(
+        &self,
+        canon_root: &Path,
+        uri: &str,
+        line: usize,
+        character: usize,
+        timeout: Duration,
+    ) -> Vec<LspLocation> {
+        if !self.implementation || timeout.is_zero() {
+            return Vec::new();
+        }
+        self.locations(
+            canon_root,
+            "textDocument/implementation",
+            position_params(uri, line, character),
+            MAX_LSP_QUERY_ITEMS,
+            timeout,
+        )
+    }
+
+    pub fn workspace_symbols(
+        &self,
+        root: &Path,
+        query: &str,
+        max_results: usize,
+        timeout: Duration,
+    ) -> Vec<LspWorkspaceSymbol> {
+        let cap = max_results.min(MAX_LSP_QUERY_ITEMS);
+        if !self.workspace_symbol || cap == 0 || timeout.is_zero() {
+            return Vec::new();
+        }
+        let start = Instant::now();
+        let Some(Value::Array(items)) =
+            self.request("workspace/symbol", json!({"query":query}), timeout)
+        else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .take_while(|_| start.elapsed() < timeout)
+            .filter_map(|item| {
+                let path = semantic_path(root, item["location"]["uri"].as_str()?)?;
+                let s = symbol(item, None)?;
+                Some(LspWorkspaceSymbol {
+                    path,
+                    name: s.name,
+                    kind: s.kind,
+                    detail: s.detail,
+                    container_name: s.container_name,
+                    line: s.line,
+                    character: s.character,
+                    end_line: s.end_line,
+                    end_character: s.end_character,
+                })
+            })
+            .take(cap)
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -75,13 +156,42 @@ impl LspClient {
             item => std::slice::from_ref(item),
         };
         let mut seen = HashSet::new();
-        items
+        let mut locations: Vec<_> = items
             .iter()
             .take_while(|_| start.elapsed() < timeout)
             .filter_map(|item| location(root, item))
             .filter(|loc| seen.insert(loc.clone()))
             .take(cap)
-            .collect()
+            .collect();
+        // Group by path only after deduplication and limiting. Read each file
+        // once, keeping at most one source file in memory at a time.
+        let mut by_path = HashMap::<_, Vec<_>>::new();
+        for loc in &mut locations {
+            by_path
+                .entry(&loc.path)
+                .or_default()
+                .push((loc.line, &mut loc.snippet));
+        }
+        for (path, mut targets) in by_path {
+            if start.elapsed() >= timeout {
+                break;
+            }
+            let Ok(text) = read_bounded(&root.join(path), MAX_FRAME_BYTES) else {
+                continue;
+            };
+            targets.sort_unstable_by_key(|(line, _)| *line);
+            let mut lines = split_lines_lsp(&text).enumerate().peekable();
+            for (target, snippet) in targets {
+                if start.elapsed() >= timeout {
+                    break;
+                }
+                while lines.next_if(|(i, _)| *i + 1 < target).is_some() {}
+                if let Some((_, line)) = lines.peek() {
+                    *snippet = Some(sanitize_lsp_single_line(line, 512));
+                }
+            }
+        }
+        locations
     }
 
     pub fn hover_info(
@@ -189,7 +299,7 @@ fn is_call_site(content: &str, loc: &LspLocation) -> bool {
     if loc.end_line != loc.line || loc.end_character <= loc.character {
         return false;
     }
-    let Some(line) = content.lines().nth(loc.line.saturating_sub(1)) else {
+    let Some(line) = split_lines_lsp(content).nth(loc.line.saturating_sub(1)) else {
         return false;
     };
     let Some(end) = utf16_offset(line, loc.end_character) else {
@@ -272,6 +382,7 @@ fn location(root: &Path, item: &Value) -> Option<LspLocation> {
         character,
         end_line,
         end_character,
+        snippet: None,
     })
 }
 
@@ -292,9 +403,8 @@ fn label(value: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn symbol(root: &Path, item: &Value, parent: Option<&str>) -> Option<LspDocumentSymbol> {
+fn symbol(item: &Value, parent: Option<&str>) -> Option<LspDocumentSymbol> {
     let (range, selection, container_name) = if let Some(loc) = item.get("location") {
-        confined_uri(root, loc["uri"].as_str()?)?;
         (&loc["range"], None, label(&item["containerName"]))
     } else {
         (
@@ -332,7 +442,15 @@ fn symbols(
         if out.len() >= cap {
             break;
         }
-        let Some(symbol) = symbol(root, item, parent) else {
+        if let Some(loc) = item.get("location")
+            && loc["uri"]
+                .as_str()
+                .and_then(|uri| semantic_path(root, uri))
+                .is_none()
+        {
+            continue;
+        }
+        let Some(symbol) = symbol(item, parent) else {
             continue;
         };
         let name = symbol.name.clone();
@@ -356,9 +474,8 @@ fn utf16_offset(line: &str, mut character: usize) -> Option<usize> {
 }
 
 pub(super) fn identifier(content: &str, line: usize, character: usize) -> Option<String> {
-    let line = content.lines().nth(line)?;
+    let line = split_lines_lsp(content).nth(line)?;
     let offset = utf16_offset(line, character)?;
-    let ident = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '$');
     let left = line[..offset].trim_end_matches(ident).len();
     let right = line.len() - line[offset..].trim_start_matches(ident).len();
     (right > offset).then(|| sanitize_lsp_single_line(&line[left..right], MAX_SYMBOL_NAME_CHARS))

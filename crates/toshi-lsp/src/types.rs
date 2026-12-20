@@ -59,6 +59,9 @@ impl LspConfig {
             {
                 return Err("server command must be a bare name or absolute path");
             }
+            if crate::detect::query_driver(&server.args) {
+                return Err("server query drivers are disabled");
+            }
             if server.args.iter().any(|arg| arg.contains('\0')) {
                 return Err("server arguments must be free of NUL");
             }
@@ -78,6 +81,13 @@ pub enum DiagnosticSeverity {
     Hint = 4,
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DiagnosticTag {
+    Unnecessary = 1,
+    Deprecated = 2,
+}
+
 /// Both line and column are one-based.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DiagnosticItem {
@@ -87,6 +97,8 @@ pub struct DiagnosticItem {
     pub severity: DiagnosticSeverity,
     pub code: Option<String>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<DiagnosticTag>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -127,12 +139,30 @@ pub struct LspLocation {
     pub character: usize,
     pub end_line: usize,
     pub end_character: usize,
+    /// Sanitized source line, when available within the query budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 
 /// A sanitized symbol returned by `textDocument/documentSymbol` (hierarchical or flat).
 /// Lines are 1-based; characters are 0-based UTF-16 code units.
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LspDocumentSymbol {
+    pub name: String,
+    pub kind: u32,
+    pub detail: Option<String>,
+    pub container_name: Option<String>,
+    pub line: usize,
+    pub character: usize,
+    pub end_line: usize,
+    pub end_character: usize,
+}
+
+/// A workspace symbol with a confined caller-relative file path.
+/// Lines are 1-based; characters are 0-based UTF-16 code units.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LspWorkspaceSymbol {
+    pub path: String,
     pub name: String,
     pub kind: u32,
     pub detail: Option<String>,
@@ -177,6 +207,51 @@ pub trait LspBridge: Send + Sync {
         _character: usize,
         _config: &LspConfig,
     ) -> Vec<LspLocation> {
+        Vec::new()
+    }
+
+    fn goto_type_definition(
+        &self,
+        _root: &str,
+        _rel_path: &str,
+        _line: usize,
+        _character: usize,
+        _config: &LspConfig,
+    ) -> Vec<LspLocation> {
+        Vec::new()
+    }
+
+    fn goto_implementation(
+        &self,
+        _root: &str,
+        _rel_path: &str,
+        _line: usize,
+        _character: usize,
+        _config: &LspConfig,
+    ) -> Vec<LspLocation> {
+        Vec::new()
+    }
+
+    fn outgoing_call_edges(
+        &self,
+        _root: &str,
+        _rel_path: &str,
+        _line: usize,
+        _character: usize,
+        _config: &LspConfig,
+    ) -> Vec<LspCallEdge> {
+        Vec::new()
+    }
+
+    /// Search the workspace of the server selected by the anchor document.
+    fn workspace_symbols(
+        &self,
+        _root: &str,
+        _rel_path: &str,
+        _query: &str,
+        _max_results: usize,
+        _config: &LspConfig,
+    ) -> Vec<LspWorkspaceSymbol> {
         Vec::new()
     }
 

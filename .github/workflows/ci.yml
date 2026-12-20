@@ -11,8 +11,11 @@ permissions:
 
 jobs:
   check:
-    name: test, clippy, doc & package
-    runs-on: ubuntu-latest
+    name: checks (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -20,6 +23,13 @@ jobs:
           toolchain: 1.99.1
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+      - name: cargo deny
+        run: cargo deny check all
       - name: cargo test
         run: cargo test --workspace
       - name: cargo clippy

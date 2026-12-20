@@ -45,15 +45,26 @@ def result(msg):
     p = msg.get('params') or {}
     if method == 'initialize':
         caps = p['capabilities']['textDocument']
+        assert caps['typeDefinition']['linkSupport'] and caps['implementation']['linkSupport']
+        assert 'symbol' in p['capabilities']['workspace']
         assert caps['definition']['linkSupport'] and caps['references'] == {}
         assert caps['hover']['contentFormat'] == ['markdown','plaintext']
         assert caps['documentSymbol']['hierarchicalDocumentSymbolSupport']
         return dict(capabilities={} if mode == 'absent' else dict(
-            callHierarchyProvider=False, referencesProvider=True, definitionProvider={},
+            callHierarchyProvider=mode=='extended', referencesProvider=True, definitionProvider={},
+            typeDefinitionProvider=True, implementationProvider={}, workspaceSymbolProvider=True,
             hoverProvider={}, documentSymbolProvider=True))
     if method == 'shutdown':
         return None
     record(method)
+    if method == 'workspace/symbol':
+        assert p == dict(query='Fo')
+        return [dict(name=bad+'Foo',kind=5,location=loc(path,1),detail=bad+'class',
+                     containerName='pkg'+bad) for path in (outside,escape,caller,caller)]
+    if method == 'callHierarchy/outgoingCalls':
+        assert p['item']['name'] == bad+'start'
+        return [dict(to=dict(name=bad+'Foo',**loc(path,1)),fromRanges=[span(5)])
+                for path in (outside,escape,caller)]
     uri = p['textDocument']['uri']
     assert uri in docs
     if method == 'textDocument/documentSymbol':
@@ -73,6 +84,12 @@ def result(msg):
         return [parent] + [node(str(i),i) for i in range(80)]
     n = p['position']['line']
     col = p['position']['character']
+    if method == 'textDocument/prepareCallHierarchy':
+        return [dict(name=bad+'start',**loc(uri,n))]
+    if method == 'textDocument/typeDefinition':
+        return [loc(outside,1),link(caller,0),link(caller,0)]
+    if method == 'textDocument/implementation':
+        return loc(caller,1)
     if method == 'textDocument/definition':
         assert col == 9
         if n == 0: return loc(caller,2)
@@ -224,6 +241,7 @@ fn explicit_definitions_warm_lazily_and_confine_all_location_shapes() {
             character: 3,
             end_line: 3,
             end_character: 7,
+            snippet: None,
         }]
     );
     let paths = |line| {
@@ -370,6 +388,22 @@ fn symbols_preserve_depth_first_containers_ranges_and_confine_flat_locations() {
 fn assert_empty(pool: &WarmLspPool, root: &str, path: &str, config: &LspConfig) {
     assert!(pool.goto_definition(root, path, 0, 9, config).is_empty());
     assert!(
+        pool.goto_type_definition(root, path, 0, 9, config)
+            .is_empty()
+    );
+    assert!(
+        pool.goto_implementation(root, path, 0, 9, config)
+            .is_empty()
+    );
+    assert!(
+        pool.outgoing_call_edges(root, path, 0, 9, config)
+            .is_empty()
+    );
+    assert!(
+        pool.workspace_symbols(root, path, "name", 1, config)
+            .is_empty()
+    );
+    assert!(
         pool.find_references(root, path, 1, 5, false, 1, config)
             .is_empty()
     );
@@ -438,5 +472,89 @@ fn timed_out_hover_and_definition_cancel_the_matching_requests() {
     assert_eq!(
         ws.requests(),
         "cancel textDocument/hover\ncancel textDocument/definition\n"
+    );
+}
+
+#[test]
+fn semantic_extensions_confine_results_and_preserve_caller_coordinates() {
+    let ws = Workspace::new();
+    fs::write(
+        ws.0.join("caller file.py"),
+        "first\r  class\x1b[31m Foo\u{202e}\r\nlast",
+    )
+    .unwrap();
+    let pool = ws.pool("mock", "extended");
+    let config = LspConfig::default();
+    pool.ensure_ready(ws.root(), SOURCE, &config).unwrap();
+    let defs = pool.goto_type_definition(ws.root(), SOURCE, 1, 5, &config);
+    assert_eq!(defs.len(), 1);
+    assert_eq!(defs[0].snippet.as_deref(), Some("class Foo"));
+    assert_eq!(
+        pool.goto_implementation(ws.root(), SOURCE, 1, 5, &config),
+        defs
+    );
+    let edges = pool.outgoing_call_edges(ws.root(), SOURCE, 1, 5, &config);
+    assert_eq!(
+        edges,
+        [LspCallEdge {
+            caller_path: SOURCE.into(),
+            caller_line: 6,
+            caller_symbol: Some("start".into()),
+            callee_path: "caller file.py".into(),
+            callee_line: 2,
+            callee_symbol: "Foo".into()
+        }]
+    );
+    let symbols = pool.workspace_symbols(ws.root(), SOURCE, "Fo", 1, &config);
+    assert_eq!(symbols.len(), 1);
+    let s = &symbols[0];
+    assert_eq!(s.path, "caller file.py");
+    assert_eq!(s.name, "Foo");
+    assert_eq!(s.detail.as_deref(), Some("class"));
+    assert_eq!(s.container_name.as_deref(), Some("pkg"));
+    assert_eq!(
+        (s.kind, s.line, s.character, s.end_line, s.end_character),
+        (5, 2, 3, 2, 7)
+    );
+}
+
+#[test]
+fn resolve_exact_unicode_identifiers_outside_comments_and_literals() {
+    let ws = Workspace::new();
+    let text = concat!(
+        "# café\r// café\r\n/* café\n café */ longer_café café2\r",
+        "\"\"\"café\ncafé\"\"\" '''café''' 'café' \x60café\x60 \"\\\" café\"\r",
+        "🦀 café = $变量\r",
+    );
+    fs::write(ws.0.join(SOURCE), text).unwrap();
+    assert_eq!(
+        crate::resolve_symbol(ws.root(), SOURCE, "café"),
+        Some((6, 3))
+    );
+    assert_eq!(
+        crate::resolve_symbol(ws.root(), SOURCE, "$变量"),
+        Some((6, 10))
+    );
+    assert_eq!(crate::resolve_symbol(ws.root(), SOURCE, "变量"), None);
+    assert_eq!(
+        crate::resolve_symbol(ws.root(), "../outside.py", "café"),
+        None
+    );
+}
+
+#[test]
+fn diagnostics_keep_known_tags_and_omit_empty_lists() {
+    use crate::DiagnosticTag::{Deprecated, Unnecessary};
+    let values = serde_json::json!([
+        {"message":"unused","range":{"start":{"line":0,"character":0}},"tags":[1,99,2]},
+        {"message":"ok","range":{"start":{"line":0,"character":0}}}
+    ]);
+    let items = crate::protocol::diagnostics(SOURCE, &values).unwrap();
+    assert_eq!(items[0].tags, [Unnecessary, Deprecated]);
+    let plain = serde_json::to_value(&items[1]).unwrap();
+    assert!(plain.get("tags").is_none());
+    assert_eq!(
+        serde_json::from_value::<crate::DiagnosticItem>(plain).unwrap(),
+        items[1]
     );
 }

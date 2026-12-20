@@ -35,14 +35,17 @@ impl ServerSpec {
         if self.id != name && self.id != self.command {
             return TrustPolicy::RequiresTrust;
         }
-        match name {
-            "rust-analyzer"
-            | "pyright-langserver"
-            | "basedpyright-langserver"
-            | "typescript-language-server"
-            | "gopls" => TrustPolicy::Hardened,
-            _ => TrustPolicy::RequiresTrust,
-        }
+        BUILTINS
+            .iter()
+            .find(|server| {
+                server.binary == name
+                    && (self.language_id.is_empty()
+                        || server
+                            .extensions
+                            .iter()
+                            .any(|ext| language(ext) == self.language_id))
+            })
+            .map_or(TrustPolicy::RequiresTrust, |server| server.trust_policy)
     }
 
     fn for_root(mut self, root: Option<&Path>) -> Option<Self> {
@@ -75,6 +78,8 @@ pub(crate) fn language(ext: &str) -> &str {
         "js" | "mjs" | "cjs" => "javascript",
         "jsx" => "javascriptreact",
         "py" | "pyi" => "python",
+        "c" | "h" => "c",
+        "cc" | "cpp" | "cxx" | "hh" | "hpp" => "cpp",
         other => other,
     }
 }
@@ -88,7 +93,8 @@ fn strings(value: &Value) -> Option<Vec<String>> {
 }
 
 fn valid_command(command: &str, args: &[String]) -> bool {
-    !command.trim().is_empty()
+    !query_driver(args)
+        && !command.trim().is_empty()
         && !command.contains('\0')
         && !args.iter().any(|arg| arg.contains('\0'))
 }
@@ -154,7 +160,10 @@ pub fn specs_from_config(servers: &BTreeMap<String, LspServerOverride>) -> Vec<S
                 "typescript" | "ts" if separate_js => &["ts", "tsx", "mts", "cts"],
                 "typescript" | "ts" => &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
                 "javascript" | "js" => &["js", "jsx", "mjs", "cjs"],
-                "python" | "py" => &["py", "pyi"],
+                "python" | "py" => PYRIGHT.extensions,
+                "go" => &["go"],
+                "c" => &["c", "h"],
+                "cpp" => &["cpp", "cc", "cxx", "hh", "hpp"],
                 other => &[other],
             };
             ServerSpec {
@@ -203,18 +212,140 @@ pub(crate) fn find_on_path_outside(root: &Path, name: &str) -> Option<PathBuf> {
     find_on_path(Some(root), name, &env::var_os("PATH")?)
 }
 
-const BUILTINS: &[(&[&str], &[&str])] = &[
-    (&["rs"], &["rust-analyzer"]),
-    (
-        &["py", "pyi"],
-        &["basedpyright-langserver", "pyright-langserver"],
-    ),
-    (&["go"], &["gopls"]),
-    (
-        &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"],
-        &["typescript-language-server"],
-    ),
+struct BuiltinServer {
+    id: &'static str,
+    binary: &'static str,
+    args: &'static [&'static str],
+    extensions: &'static [&'static str],
+    language_id: &'static str,
+    root_markers: &'static [&'static str],
+    debounce_ms: u64,
+    trust_policy: TrustPolicy,
+}
+
+const TYPESCRIPT: BuiltinServer = BuiltinServer {
+    id: "typescript-language-server",
+    binary: "typescript-language-server",
+    args: &["--stdio"],
+    extensions: &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
+    language_id: "typescript",
+    root_markers: &["package.json", "tsconfig.json", "pnpm-workspace.yaml"],
+    debounce_ms: 150,
+    trust_policy: TrustPolicy::Hardened,
+};
+
+const PYRIGHT: BuiltinServer = BuiltinServer {
+    id: "pyright-langserver",
+    binary: "pyright-langserver",
+    args: &["--stdio"],
+    extensions: &["py", "pyi"],
+    language_id: "python",
+    root_markers: &[
+        "pyrightconfig.json",
+        "basedpyrightconfig.json",
+        "pyproject.toml",
+        "ty.toml",
+        "pyrefly.toml",
+    ],
+    debounce_ms: 150,
+    trust_policy: TrustPolicy::Hardened,
+};
+
+// First installed candidate wins within each language family.
+const BUILTINS: &[BuiltinServer] = &[
+    BuiltinServer {
+        id: "rust-analyzer",
+        binary: "rust-analyzer",
+        args: &[],
+        extensions: &["rs"],
+        language_id: "rust",
+        root_markers: &["Cargo.toml"],
+        debounce_ms: 150,
+        trust_policy: TrustPolicy::Hardened,
+    },
+    BuiltinServer {
+        id: "tsgo",
+        binary: "tsgo",
+        args: &["--lsp", "--stdio"],
+        ..TYPESCRIPT
+    },
+    BuiltinServer {
+        id: "vtsls",
+        binary: "vtsls",
+        ..TYPESCRIPT
+    },
+    TYPESCRIPT,
+    BuiltinServer {
+        id: "ty",
+        binary: "ty",
+        args: &["server"],
+        ..PYRIGHT
+    },
+    BuiltinServer {
+        id: "pyrefly",
+        binary: "pyrefly",
+        args: &["lsp"],
+        trust_policy: TrustPolicy::RequiresTrust,
+        ..PYRIGHT
+    },
+    BuiltinServer {
+        id: "basedpyright-langserver",
+        binary: "basedpyright-langserver",
+        ..PYRIGHT
+    },
+    PYRIGHT,
+    BuiltinServer {
+        id: "gopls",
+        binary: "gopls",
+        args: &[],
+        extensions: &["go"],
+        language_id: "go",
+        root_markers: &["go.mod", "go.work"],
+        debounce_ms: 150,
+        trust_policy: TrustPolicy::Hardened,
+    },
+    BuiltinServer {
+        id: "clangd",
+        binary: "clangd",
+        args: &[
+            "--background-index",
+            "--header-insertion=never",
+            "--pch-storage=memory",
+        ],
+        extensions: &["c", "h", "cc", "cpp", "cxx", "hh", "hpp"],
+        language_id: "cpp",
+        root_markers: &["compile_commands.json"],
+        debounce_ms: 150,
+        trust_policy: TrustPolicy::Hardened,
+    },
 ];
+
+pub(crate) fn root_markers(language_id: &str) -> Vec<&'static str> {
+    let family = match language_id {
+        "javascript" | "javascriptreact" | "typescriptreact" => "typescript",
+        "c" => "cpp",
+        other => other,
+    };
+    if let Some(server) = BUILTINS.iter().find(|server| server.language_id == family) {
+        return server.root_markers.to_vec();
+    }
+    let mut markers = Vec::new();
+    for marker in BUILTINS.iter().flat_map(|server| server.root_markers) {
+        if !markers.contains(marker) {
+            markers.push(*marker);
+        }
+    }
+    markers
+}
+
+pub(crate) fn query_driver(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.split('=').next(),
+            Some("--query-driver" | "-query-driver")
+        )
+    })
+}
 
 pub struct ServerCatalog {
     pub overrides: Vec<ServerSpec>,
@@ -227,7 +358,9 @@ impl ServerCatalog {
     pub fn detect(&self, root: &Path) -> BTreeMap<String, ServerSpec> {
         BUILTINS
             .iter()
-            .flat_map(|(extensions, _)| extensions.iter().copied())
+            .flat_map(|server| server.extensions.iter().copied())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .chain(
                 self.overrides
                     .iter()
@@ -283,6 +416,9 @@ impl ServerCatalog {
             .iter()
             .find(|spec| spec.extensions.iter().any(|e| e == ext))
         {
+            if !valid_command(&found.command, &found.args) {
+                return None;
+            }
             let mut spec = found.clone();
             if spec.language_id.is_empty() {
                 spec.language_id = language(ext).into();
@@ -292,27 +428,26 @@ impl ServerCatalog {
         if !self.allow_path_discovery {
             return None;
         }
-        let (_, names) = BUILTINS
-            .iter()
-            .find(|(extensions, _)| extensions.contains(&ext))?;
-        names.iter().find_map(|&id| {
-            let command = find_on_path(root, id, &env::var_os("PATH")?)?
+        resolve_builtin(root, ext, &env::var_os("PATH")?)
+    }
+}
+
+pub(crate) fn resolve_builtin(root: Option<&Path>, ext: &str, paths: &OsStr) -> Option<ServerSpec> {
+    BUILTINS
+        .iter()
+        .filter(|server| server.extensions.contains(&ext))
+        .find_map(|server| {
+            let command = find_on_path(root, server.binary, paths)?
                 .to_str()?
                 .to_owned();
-            let args = if id.ends_with("server") {
-                vec!["--stdio".into()]
-            } else {
-                Vec::new()
-            };
             Some(ServerSpec {
-                id: id.into(),
+                id: server.id.into(),
                 language_id: language(ext).into(),
                 command,
-                args,
+                args: server.args.iter().map(|&s| s.into()).collect(),
                 extensions: vec![ext.into()],
-                debounce_ms: 150,
+                debounce_ms: server.debounce_ms,
                 initialization_options: None,
             })
         })
-    }
 }

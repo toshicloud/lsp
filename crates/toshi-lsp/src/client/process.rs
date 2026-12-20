@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::detect::ServerSpec;
 use crate::hardening::{
-    checked_options_with_rustc, is_pyright, is_rust_analyzer, kill_process_group,
+    checked_options_with_rustc, configuration_section, is_pyright, kill_process_group,
     scrubbed_env_for_spec, spawn_isolated,
 };
 use crate::protocol::{path_to_file_uri, read_frame, write_frame};
@@ -126,9 +126,7 @@ impl LspClient {
         let rpc = Arc::new(Rpc::new(
             out,
             !trusted && is_pyright(spec),
-            is_rust_analyzer(spec)
-                .then(|| init_options.clone())
-                .flatten(),
+            configuration_section(spec).zip(init_options.clone()),
         ));
         let mut client = Self {
             root: root.into(),
@@ -144,6 +142,9 @@ impl LspClient {
             pull: false,
             hierarchy: false,
             definition: false,
+            type_definition: false,
+            implementation: false,
+            workspace_symbol: false,
             references: false,
             hover: false,
             document_symbol: false,
@@ -216,8 +217,9 @@ impl LspClient {
             "processId":std::process::id(), "rootUri":path_to_file_uri(&self.root),
             "capabilities":{
                 "window":{"workDoneProgress":true},
-                "workspace":{"configuration":true},
-                "textDocument":{"diagnostic":{}, "publishDiagnostics":{"versionSupport":true},
+                "workspace":{"configuration":true, "symbol":{}},
+                "textDocument":{"diagnostic":{}, "publishDiagnostics":{"versionSupport":true,"tagSupport":{"valueSet":[1,2]}},
+                    "typeDefinition":{"linkSupport":true}, "implementation":{"linkSupport":true},
                     "definition":{"linkSupport":true}, "references":{},
                     "hover":{"contentFormat":["markdown","plaintext"]},
                     "documentSymbol":{"hierarchicalDocumentSymbolSupport":true},
@@ -237,6 +239,9 @@ impl LspClient {
         self.pull = advertised("diagnosticProvider");
         self.hierarchy = advertised("callHierarchyProvider");
         self.definition = advertised("definitionProvider");
+        self.type_definition = advertised("typeDefinitionProvider");
+        self.implementation = advertised("implementationProvider");
+        self.workspace_symbol = advertised("workspaceSymbolProvider");
         self.references = advertised("referencesProvider");
         self.hover = advertised("hoverProvider");
         self.document_symbol = advertised("documentSymbolProvider");

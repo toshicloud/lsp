@@ -45,6 +45,9 @@ pub struct LspClient {
     pull: bool,
     hierarchy: bool,
     pub(super) definition: bool,
+    pub(super) type_definition: bool,
+    pub(super) implementation: bool,
+    pub(super) workspace_symbol: bool,
     pub(super) references: bool,
     pub(super) hover: bool,
     pub(super) document_symbol: bool,
@@ -190,10 +193,9 @@ impl LspClient {
                 .min(CALL_HIERARCHY_TIMEOUT)
                 .saturating_sub(start.elapsed())
         };
-        let mut edges = Vec::new();
         if !self.hierarchy {
             if !self.references || remaining().is_zero() {
-                return edges;
+                return Vec::new();
             }
             // sync_disk leases the map out of open_docs. A standalone client may instead
             // read it in place, releasing the mutex before the references request.
@@ -218,6 +220,46 @@ impl LspClient {
                 remaining(),
             );
         }
+        self.hierarchy_edges(
+            canon_root,
+            (uri, line, character),
+            remaining(),
+            "callHierarchy/incomingCalls",
+            protocol::call_edge,
+        )
+    }
+
+    pub fn outgoing_call_edges(
+        &self,
+        canon_root: &Path,
+        uri: &str,
+        line: usize,
+        character: usize,
+        timeout: Duration,
+    ) -> Vec<LspCallEdge> {
+        self.hierarchy_edges(
+            canon_root,
+            (uri, line, character),
+            timeout.min(CALL_HIERARCHY_TIMEOUT),
+            "callHierarchy/outgoingCalls",
+            protocol::outgoing_edge,
+        )
+    }
+
+    fn hierarchy_edges(
+        &self,
+        canon_root: &Path,
+        (uri, line, character): (&str, usize, usize),
+        timeout: Duration,
+        method: &str,
+        parse: impl Fn(&Path, &Value, &str, &Value) -> Option<LspCallEdge>,
+    ) -> Vec<LspCallEdge> {
+        let start = Instant::now();
+        let remaining = || timeout.saturating_sub(start.elapsed());
+        let mut edges = Vec::new();
+        if !self.hierarchy || timeout.is_zero() {
+            return edges;
+        }
         let params =
             json!({"textDocument":{"uri":uri},"position":{"line":line,"character":character}});
         let Some(Value::Array(items)) =
@@ -229,22 +271,22 @@ impl LspClient {
             if remaining().is_zero() {
                 break;
             }
-            let Some(callee) = protocol::confined_item(canon_root, &item) else {
+            let Some(path) = protocol::confined_item(canon_root, &item) else {
                 continue;
             };
-            let Some(Value::Array(calls)) = self.request(
-                "callHierarchy/incomingCalls",
-                json!({"item":item}),
-                remaining(),
-            ) else {
+            let Some(Value::Array(calls)) = self.request(method, json!({"item":item}), remaining())
+            else {
                 continue;
             };
             for call in calls {
                 if remaining().is_zero() {
                     return edges;
                 }
-                if let Some(edge) = protocol::call_edge(canon_root, &item, &callee, &call) {
+                if let Some(edge) = parse(canon_root, &item, &path, &call) {
                     edges.push(edge);
+                    if edges.len() == crate::MAX_LSP_QUERY_ITEMS {
+                        return edges;
+                    }
                 }
             }
         }
