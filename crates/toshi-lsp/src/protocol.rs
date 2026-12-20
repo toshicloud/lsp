@@ -5,11 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use crate::{DiagnosticItem, DiagnosticSeverity, LspCallEdge};
+use crate::{
+    DiagnosticItem, DiagnosticSeverity, LspCallEdge, MAX_SYMBOL_NAME_CHARS, is_safe_lsp_path,
+    sanitize_lsp_single_line,
+};
 use serde_json::Value;
 
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_HEADER_LINES: usize = 32;
+const MAX_NOISE_LINES: usize = 64;
 pub const MAX_HEADER_LINE_BYTES: usize = 8192;
 
 fn invalid() -> io::Error {
@@ -19,16 +23,30 @@ fn invalid() -> io::Error {
 pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut length = None;
     let mut buf = Vec::new();
-    for index in 0..=MAX_HEADER_LINES {
+    let mut noise = 0;
+    let mut headers = 0;
+    loop {
         buf.clear();
         let size = reader
             .by_ref()
             .take(MAX_HEADER_LINE_BYTES as u64 + 1)
             .read_until(b'\n', &mut buf)?;
-        if size == 0 && index == 0 {
+        if size == 0 && headers == 0 && noise == 0 {
             return Ok(None);
         }
-        if size > MAX_HEADER_LINE_BYTES || !buf.is_ascii() {
+        if size > MAX_HEADER_LINE_BYTES || !buf.ends_with(b"\n") {
+            return Err(invalid());
+        }
+        // Some servers print a banner before speaking LSP. Never resynchronize
+        // inside a frame or skip a malformed Content-Length header.
+        if length.is_none() && !is_header(&buf) {
+            noise += 1;
+            if noise > MAX_NOISE_LINES {
+                return Err(invalid());
+            }
+            continue;
+        }
+        if !buf.is_ascii() {
             return Err(invalid());
         }
         let line = std::str::from_utf8(&buf)
@@ -36,11 +54,19 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
             .strip_suffix("\r\n")
             .ok_or_else(invalid)?;
         if line.is_empty() {
-            let mut data = vec![0; length.ok_or_else(invalid)?];
-            reader.read_exact(&mut data)?;
+            let length = length.ok_or_else(invalid)?;
+            let mut data = Vec::new();
+            reader.by_ref().take(length as u64).read_to_end(&mut data)?;
+            if data.len() != length {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
             return serde_json::from_slice(&data)
                 .map(Some)
                 .map_err(|_| invalid());
+        }
+        headers += 1;
+        if headers > MAX_HEADER_LINES {
+            return Err(invalid());
         }
         let (key, value) = line.split_once(':').ok_or_else(invalid)?;
         if key.is_empty()
@@ -61,7 +87,15 @@ pub fn read_frame<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
             length = Some(n);
         }
     }
-    Err(invalid())
+}
+
+fn is_header(line: &[u8]) -> bool {
+    let key = line.split(|&b| b == b':').next().unwrap_or_default();
+    key.trim_ascii().eq_ignore_ascii_case(b"Content-Length")
+        || (line.ends_with(b"\r\n")
+            && key.len() < line.len()
+            && !key.is_empty()
+            && key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'))
 }
 
 pub fn frame_fits(value: &Value) -> bool {
@@ -126,20 +160,24 @@ fn one_based(number: &Value) -> Option<usize> {
 }
 
 pub fn diagnostics(path: &str, values: &Value) -> Option<Vec<DiagnosticItem>> {
+    if !is_safe_lsp_path(path) {
+        return None;
+    }
     values
         .as_array()?
         .iter()
         .map(|v| {
             let start = &v["range"]["start"];
-            let severity = match v.get("severity").map(Value::as_u64) {
-                None | Some(Some(1)) => DiagnosticSeverity::Error,
-                Some(Some(2)) => DiagnosticSeverity::Warning,
-                Some(Some(3)) => DiagnosticSeverity::Information,
-                Some(Some(4)) => DiagnosticSeverity::Hint,
+            let severity = match &v["severity"] {
+                Value::Null => DiagnosticSeverity::Error,
+                n if n == 1 => DiagnosticSeverity::Error,
+                n if n == 2 => DiagnosticSeverity::Warning,
+                n if n == 3 => DiagnosticSeverity::Information,
+                n if n == 4 => DiagnosticSeverity::Hint,
                 _ => return None,
             };
             let code = match &v["code"] {
-                Value::String(s) => Some(s.clone()),
+                Value::String(s) => Some(sanitize_lsp_single_line(s, 64)),
                 Value::Number(n) => Some(n.to_string()),
                 _ => None,
             };
@@ -149,7 +187,7 @@ pub fn diagnostics(path: &str, values: &Value) -> Option<Vec<DiagnosticItem>> {
                 column: one_based(&start["character"])?,
                 severity,
                 code,
-                message: v["message"].as_str()?.into(),
+                message: sanitize_lsp_single_line(v["message"].as_str()?, 512),
             })
         })
         .collect()
@@ -170,18 +208,23 @@ pub fn confined_uri(root: &Path, uri: &str) -> Option<String> {
 
 pub fn call_edge(root: &Path, item: &Value, callee: &str, call: &Value) -> Option<LspCallEdge> {
     let from = &call["from"];
+    let caller_path = confined_item(root, from)?;
+    if !is_safe_lsp_path(&caller_path) || !is_safe_lsp_path(callee) {
+        return None;
+    }
+    let symbol = |name: &str| sanitize_lsp_single_line(name, MAX_SYMBOL_NAME_CHARS);
     let line =
         |v: &Value| one_based(&v.get("selectionRange").unwrap_or(&v["range"])["start"]["line"]);
     Some(LspCallEdge {
-        caller_path: confined_item(root, from)?,
+        caller_path,
         caller_line: call["fromRanges"]
             .get(0)
             .and_then(|r| one_based(&r["start"]["line"]))
             .or_else(|| line(from))?,
-        caller_symbol: from["name"].as_str().map(str::to_owned),
+        caller_symbol: from["name"].as_str().map(symbol),
         callee_path: callee.into(),
         callee_line: line(item)?,
-        callee_symbol: item["name"].as_str()?.into(),
+        callee_symbol: symbol(item["name"].as_str()?),
     })
 }
 

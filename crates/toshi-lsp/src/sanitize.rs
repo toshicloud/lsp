@@ -48,7 +48,7 @@ fn c1_introducer_state(code: u32) -> Option<VtState> {
 /// `input` with ANSI escape sequences (7-bit `ESC`-introduced including nF intermediate sequences such as
 /// `ESC ( B`, CSI, OSC, DCS, SOS, PM and APC, and 8-bit C1 sequences), C0/DEL/C1 control characters other than
 /// `\n` and `\t`, and [invisible format characters](is_invisible_format_char) removed.
-pub fn sanitize_text(input: &str) -> String {
+fn terminal_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut state = VtState::Ground;
 
@@ -164,20 +164,77 @@ pub fn sanitize_text(input: &str) -> String {
     out
 }
 
-/// [`sanitize_text`] with `\n`, `\r` and `\t` removed too, for one-line fields such as titles, ids and labels.
+/// Strip hidden comments and inline image embeds from multiline hover text.
+/// Parse after terminal cleanup so invisible characters cannot split a delimiter.
+pub fn sanitize_text(input: &str) -> String {
+    let clean = terminal_text(input);
+    if !clean.contains("<!--") && !clean.contains("![") {
+        return clean;
+    }
+    let mut visible = String::with_capacity(clean.len());
+    let mut rest = clean.as_str();
+    while let Some((before, comment)) = rest.split_once("<!--") {
+        visible.push_str(before);
+        let Some((_, after)) = comment.split_once("-->") else {
+            rest = "";
+            break;
+        };
+        rest = after;
+    }
+    visible.push_str(rest);
+
+    let mut out = String::with_capacity(visible.len());
+    rest = &visible;
+    while let Some((before, label)) = rest.split_once("![") {
+        out.push_str(before);
+        let after = skip_balanced(label, '[', ']');
+        if let Some(url) = after.strip_prefix('(') {
+            rest = skip_balanced(url, '(', ')');
+        } else {
+            // Not an image (e.g. a Rust attribute). Keep the scanned text
+            // without rescanning nested or unmatched opening brackets.
+            out.push_str("![");
+            out.push_str(&label[..label.len() - after.len()]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Consume through the matching delimiter, or to the end for an unclosed span.
+fn skip_balanced(text: &str, open: char, close: char) -> &str {
+    let mut depth = 1;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == open {
+            depth += 1;
+        } else if c == close {
+            depth -= 1;
+            if depth == 0 {
+                return chars.as_str();
+            }
+        }
+    }
+    ""
+}
+
+/// Terminal-safe text with `\n`, `\r` and `\t` removed too, for one-line fields such as titles, ids and labels.
 pub fn sanitize_single_line(input: &str) -> String {
-    sanitize_text(input)
+    terminal_text(input)
         .chars()
         .filter(|&c| c != '\n' && c != '\r' && c != '\t')
         .collect()
 }
 
-/// [`sanitize_text`] as one line of at most `max_chars` characters: each whitespace run becomes one space, the
+/// Terminal-safe text as one line of at most `max_chars` characters: each whitespace run becomes one space, the
 /// ends are trimmed, and a longer line is cut to `max_chars - 1` characters (trailing spaces dropped) followed by
 /// `…`. A non-empty line with `max_chars` of 0 or 1 becomes `…` alone.
 pub fn sanitize_collapsed_line(input: &str, max_chars: usize) -> String {
     let mut chars: Vec<char> = Vec::new();
-    for c in sanitize_text(input).chars() {
+    for c in terminal_text(input).chars() {
         if c.is_whitespace() {
             if chars.last().is_some_and(|last| *last != ' ') {
                 chars.push(' ');

@@ -17,6 +17,8 @@ mod tests;
 #[cfg(test)]
 mod tests_reliability;
 #[cfg(test)]
+mod tests_sanitize;
+#[cfg(test)]
 mod tests_security;
 #[cfg(test)]
 mod tests_semantic;
